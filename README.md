@@ -60,3 +60,19 @@ for name in ("mxfp4.mp4", "mxfp4_fouroversix.mp4"):
 ```
 
 OpenAI Codex assisted with running the comparison, scoring, and preparing this report.
+
+## Generated serving smoke sample at the W1 submission commit
+
+[Download the FourOverSix serving response](smoke.mp4?raw=true) generated at `2a35f1dd13a19801d9f1328cfba15dd04941339a`. This separate smoke case checks the real Wan-AI/Wan2.2-T2V-A14B-Diffusers BF16 checkpoint and one Ascend 950DT using the software versions above. It does not enter the 720p quality comparison.
+
+The server used `--quantization mxfp4_fouroversix --dtype bfloat16 --enforce-eager`. The request specified 512×512, 8 frames at 8 FPS, 2 steps, guidance 4.0 and seed 42. The response decoded to 9 distinct frames at 8 FPS (1.125 seconds).
+
+- Prompt — Two anthropomorphic cats in boxing gear on a spotlighted stage.
+- Negative prompt — low quality, blurry, watermark, text
+- File SHA-256 — `c686e5da5d521cfc96fff476c7cf87a0a0e8cd7912035424bc37f1f3651e412b`
+
+The test downloads the generated video from `/v1/videos`. A local pytest hook saved a copy of those bytes.
+
+```bash
+python -m pytest -s -v tests/e2e/online_serving/test_wan22_t2v.py -m 'core_model and npu and A5' --run-level core_model
+```
