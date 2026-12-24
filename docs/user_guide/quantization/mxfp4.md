@@ -52,6 +52,128 @@ C7, Smooth scales or step/layer fallback. The W4A8 preset requires a
 grouped layer. See [grouped weight preparation](../../design/feature/quantization.md#grouped-mx-weight-preparation-on-ascend)
 for the integration contract.
 
+## MAGI-2 Preview on Ascend 950
+
+BF16 requires the Ascend 950 fused `local_moe_ffn` from MindIE-SD !1147.
+See the BF16 setup and smoke test in
+`recipes/SandAI/MAGI-2-preview-NPU.md` on this branch.
+The [SD integration contract](../../design/module/diffusion/diffusion_model_integration.md#magi-2-preview-on-ascend-with-mindie-sd)
+also describes the proposed MX extension. The test stand-in is opt-in
+and excluded from production. MindIE-SD 3.3.4 lacks both interfaces.
+
+For W4A4F8, add both options to the Preview launch command.
+
+```bash
+--diffusion-quantization-config '{"quant_method":"mxfp4","act_quant":"fp4"}' \
+--diffusion-kv-cache-dtype mxfp8
+```
+
+The first option selects MXFP4 weights and activations on grouped
+projections, routed experts and shared experts. The second requests MXFP8 packed
+attention. Use `w4a8_mxfp4` for FP8 activations with the same W4 storage
+or `mxfp8` for online W8A8. The text encoder, VAE and router keep their
+original precision. Only the Preview transformer is quantized.
+
+The loader reads `preview/config.json`. For serialized W4 weights, set
+`is_checkpoint_mxfp4_serialized` to `true` in `quantization_config`.
+The original Preview `w4a8_mxfp4` export uses the same packed FP4 bytes.
+An explicit W4A4 request overrides its runtime activation selection and
+preserves checkpoint scale and layer metadata. Without an override the
+export uses W4A8. With floating weights Omni quantizes each local shard
+at load time. Use full paths in `ignored_layers`. To keep a fused FFN
+in BF16, list all five modules under the same prefix (for example,
+`transformer.block.layers.2.mlp.`) and store them in BF16. These are
+`moe_mlp`, `shared_expert_fc1`, `shared_expert_fc2`,
+`modality_specific_shared_expert_fc1` and
+`modality_specific_shared_expert_fc2`. The BF16 call still requires SD.
+Split and merge projections can be configured independently through
+`ignored_layers`. Use a single transformer policy. Nested
+`transformer.*` component overrides and MXFP8 attention skip selectors
+for steps or layers are rejected at startup.
+C7, Smooth, fallback schedules, serialized MXFP8 and AllGather mmap
+offload are unsupported for this integration.
+
+### Two-device W4A4F8 experiment with the test backend
+
+Use this recipe only for integration testing. It mounts the test implementation
+of `mindiesd.magi2` into one disposable container. Grouped linear, quantized
+`local_moe_ffn` and packed attention use this implementation. It exercises NPU
+operations but does not measure the performance of a fused MX backend.
+The BF16 operator still needs a separate MindIE-SD build with !1147.
+
+From the checkout root on an Ascend 950PR host, select two idle devices
+with `npu-smi info`. Use a complete local Preview checkpoint including the
+text encoder and decoders. For this run the Preview weights must already be
+packed W4 with scales and all MoE banks quantized. Check that the host's
+`/etc/hccl_rootinfo.json` describes both devices and its topology file is
+visible under the mounted driver directory. Missing network metadata can
+prevent HCCL initialization. This two-worker topology is experimental.
+
+Run the following in Bash. Set `MODEL` to the absolute checkpoint root and
+`CARD_A` and `CARD_B` to the selected device IDs. The example image uses
+Python 3.12.13. Adjust the MindIE-SD mount destination for other images.
+
+```bash
+(
+  set -euo pipefail
+  : "${MODEL:?set checkpoint root}" "${CARD_A:?set first device}" "${CARD_B:?set second device}"
+  test "$CARD_A" != "$CARD_B"
+  test -s "$MODEL/preview/config.json"
+  test -s /etc/hccl_rootinfo.json
+  image=${IMAGE:-quay.io/ascend/vllm-omni:nightly-20261217-cbe49b2-a5}
+  mock=$PWD/tests/diffusion/models/magi2/mock_mindiesd.py
+  test -f "$mock"
+  run=$(mktemp -d "$PWD/magi2-sp2.XXXXXXXX")
+  echo "Saving output in $run"
+  cid=$(docker run -d --rm --network none --shm-size=32g \
+    --device="/dev/davinci$CARD_A" --device="/dev/davinci$CARD_B" \
+    --device=/dev/davinci_manager --device=/dev/hisi_hdc \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+    -v /usr/local/dcmi:/usr/local/dcmi:ro \
+    -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+    -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
+    -v "$PWD:/work:ro" -v "$MODEL:/model:ro" -v "$run:/output" -w /output \
+    -v "$mock:/usr/local/python3.12.13/lib/python3.12/site-packages/mindiesd/magi2.py:ro" \
+    -e GLOO_SOCKET_IFNAME=lo -e VLLM_HOST_IP=127.0.0.1 -e HF_HUB_OFFLINE=1 \
+    -e VLLM_TARGET_DEVICE=npu -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
+    -e OMP_NUM_THREADS=2 -e PYTHONDONTWRITEBYTECODE=1 \
+    -e MAGI2_ALLOW_UNSUPPORTED_TOPOLOGY=1 -e MAGI2_DETERMINISTIC=0 \
+    -e VLLM_USE_BREAKABLE_CUDAGRAPH=0 -e VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600 \
+    -e PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+    -e 'STAGE={"0":{"pin_cpu_memory":false}}' \
+    -e 'MX={"quant_method":"mxfp4","is_checkpoint_mxfp4_serialized":true,"act_quant":"fp4"}' \
+    --entrypoint /bin/bash "$image" -c '
+      source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || source /usr/local/Ascend/cann/set_env.sh
+      export PYTHONPATH="/work:$PYTHONPATH"
+      exec vllm serve /model --omni --model-class-name Magi2Pipeline \
+        --num-gpus 2 --tensor-parallel-size 1 --ulysses-degree 2 --enforce-eager \
+        --host 127.0.0.1 --port 8097 --stage-init-timeout 1800 --init-timeout 1800 \
+        --stage-overrides "$STAGE" --diffusion-quantization-config "$MX" \
+        --diffusion-kv-cache-dtype mxfp8 > /output/server.log 2>&1
+    ')
+  trap 'docker stop -t 20 "$cid" >/dev/null 2>&1 || true' EXIT
+  for attempt in {1..600}; do
+    docker exec "$cid" curl -sf --max-time 5 http://127.0.0.1:8097/health -o /dev/null && break
+    docker inspect "$cid" >/dev/null
+    sleep 3
+  done
+  docker exec "$cid" curl -fsS --max-time 5 http://127.0.0.1:8097/health -o /dev/null
+  docker exec "$cid" curl -fsS --max-time 3600 http://127.0.0.1:8097/v1/videos/sync \
+    -H 'Accept: video/mp4' --form-string 'prompt=A fox walks through snow' \
+    --form-string seconds=10 --form-string size=448x256 --form-string num_frames=125 \
+    --form-string fps=12.5 --form-string num_inference_steps=30 --form-string seed=42 \
+    --form-string 'extra_params={"resolution":"272p"}' -o /output/fox.mp4
+  docker exec "$cid" ffprobe -v error -select_streams v:0 -count_frames \
+    -show_entries stream=width,height,avg_frame_rate,nb_read_frames -of json /output/fox.mp4
+  grep 'TEST ONLY MindIE-SD mock' "$run/server.log"
+)
+```
+
+Check for 125 frames at 448 × 256 and 12.5 fps. The server log should name
+`grouped_linear` and `local_moe_ffn` with `weight=mxfp4 act=fp4`, and
+`packed_attention` with `act=fp8`. Keep the output directory for diagnosis.
+Stopping the container removes the mock mount. No installed package is modified.
+
 ## Explicit fake-quantization reference
 
 For a merged BF16 H3 transformer, `mxfp4_fake` offers explicit

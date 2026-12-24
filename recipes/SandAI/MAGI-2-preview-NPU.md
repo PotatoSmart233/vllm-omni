@@ -37,6 +37,46 @@ below. It does not expand the qualification scope of the separate
 
 ## Checkpoint and setup
 
+### Ascend 950 BF16 operator prerequisite for this branch
+
+This branch requires the fused MindIE-SD `local_moe_ffn` implementation for
+BF16 experts. The original environment in the table below and the common
+`mindiesd==3.3.4` pin alone are insufficient. Use an isolated image with a
+matching Ascend 950 toolkit, PyTorch and torch_npu. The operator smoke used
+CANN 9.3.0.P253, PyTorch 2.13.0+cpu and torch_npu 2.13.0.post1.
+The original four-device serving results below predate this dependency.
+For a separate all-W4 test on two devices, use the
+[W4A4F8 experiment](../../docs/user_guide/quantization/mxfp4.md#two-device-w4a4f8-experiment-with-the-test-backend).
+
+After installing the common dependencies, use a MindIE-SD build from
+[`89a82851`](https://github.com/Ascend/MindIE-SD/tree/89a82851b38083218c8f8e2f9347e84822f3af79)
+with the Ascend 950 kernel, ACLNN library and PyTorch registration.
+Follow the [source build instructions](https://github.com/Ascend/MindIE-SD/blob/89a82851b38083218c8f8e2f9347e84822f3af79/docs/zh/installation.md)
+for the build dependencies in the isolated environment. Keep the CANN
+environment and custom operator paths active for all workers.
+
+```bash
+git clone https://github.com/Ascend/MindIE-SD.git
+(
+  cd MindIE-SD
+  git checkout --detach 89a82851b38083218c8f8e2f9347e84822f3af79
+  python setup.py bdist_wheel
+  python -m pip install --no-deps --force-reinstall dist/mindiesd-*.whl
+)
+```
+
+From the vLLM-Omni checkout, verify operator registration and run both
+router bias cases on an allocated device before serving. Verify two passes.
+The startup check rejects a missing plugin or ACLNN implementation.
+The quantized test backend cannot satisfy this BF16 requirement.
+
+```bash
+python -c 'from vllm_omni.diffusion.models.magi2.sd import check_bf16_local_moe_ffn as check; check()'
+python -m pytest -q --run-level=core_model tests/diffusion/models/magi2/test_npu_moe.py
+```
+
+### Preview assets
+
 Use a complete local `sand-ai/MAGI-2-preview` checkpoint containing
 `preview/`, `text_encoder/`, `vae/`, `turbo_vae/`, and
 `stable-audio-open-1.0/`. The refiner directory is not required. The PR uses
@@ -44,10 +84,9 @@ pre-existing local assets; their Hub revision was not recorded. Pin and
 record the checkpoint revision when preparing a new deployment rather than
 assuming that a later download is identical.
 
-Use the matched Ascend environment below with the PR checkout installed.
-Keep its PyTorch, `torch_npu`, CANN, driver, and vLLM-Ascend stack matched;
-these commands do not install or replace that stack. Make `ffmpeg` and
-`ffprobe` available for muxing and media verification.
+Use the isolated Ascend 950 environment from the operator setup above.
+Keep PyTorch, `torch_npu`, CANN, the driver and vLLM-Ascend compatible.
+Make `ffmpeg` and `ffprobe` available for muxing and media verification.
 
 ```bash
 export REPO_DIR=/path/to/vllm-omni
@@ -73,7 +112,10 @@ Native auxiliary-component CPU staging remains active. The launch disables
 pinned CPU staging with `pin_cpu_memory=false`; it does not enable
 transformer layerwise offload.
 
-## Software environment
+## Historical software environment
+
+These versions describe the original four-device run. They predate the
+fused BF16 operator required by this branch.
 
 | Item | Value |
 | --- | --- |

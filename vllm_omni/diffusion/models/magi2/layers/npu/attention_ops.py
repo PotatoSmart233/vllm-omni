@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import torch
-import torch_npu
 
 from ..native.attention_ops import varlen_attention_with_sink as native_varlen_attention_with_sink
 
@@ -39,6 +38,8 @@ def varlen_attention_with_sink(
             softcap=softcap,
             sink=sink,
         )
+    import torch_npu
+
     del max_seqlen_q, max_seqlen_k
     if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
         raise ValueError("packed attention expects q/k/v shaped [tokens,heads,dim]")
