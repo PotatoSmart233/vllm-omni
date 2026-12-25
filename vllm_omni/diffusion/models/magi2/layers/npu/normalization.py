@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import torch
-import torch_npu
 
 from ...common_layers import ModalityDispatcher
 from ..native.normalization import MultiModalityRMSNorm as NativeMultiModalityRMSNorm
@@ -22,6 +21,8 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
     ) -> torch.Tensor:
         if tensor.device.type != "npu" or self.num_patterns != 1 or tensor.shape[-1] != self.dim:
             return super().forward(tensor, modality_dispatcher)
+
+        import torch_npu
 
         original_dtype = tensor.dtype
         compute = tensor.float()

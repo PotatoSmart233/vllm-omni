@@ -174,6 +174,142 @@ Selection is automatic. Matching BF16 inputs use fusion, which can normalize
 the sum before BF16 rounding; this policy does not enforce the native rounding
 boundary for that case. Calls without a residual still use `npu_rms_norm`.
 
+## MAGI-2 Preview on Ascend with MindIE-SD
+
+On Ascend 950 the BF16 path calls the internal
+[MindIE-SD !1147 implementation](https://github.com/Ascend/MindIE-SD/blob/89a82851b38083218c8f8e2f9347e84822f3af79/mindiesd/layers/_local_moe_ffn.py#L671-L718)
+in `mindiesd.layers._local_moe_ffn` with `fused=True`. The build needs
+the Ascend 950 kernel, ACLNN library and PyTorch registration. The
+3.3.4 wheel predates this operator. Missing operators and kernel errors
+propagate to the caller. Quantized calls use the proposed
+`mindiesd.magi2` namespace. Only tests provide that extension today.
+
+Omni owns checkpoint parsing, weight preparation, modality order,
+FP32 routing, Ulysses and inter-rank reductions. SD owns all activation
+quantization, local expert execution and temporary storage. Operations
+consume read-only inputs on the current device and stream. Preserve
+token order and return BF16 outputs. Packed FP4 slices with nonzero
+storage offsets must address the correct bank.
+
+### Precision and storage
+
+Both `Magi2GroupedLinear` and the NPU MH-MoE layer use
+`create_grouped_quant_method(prefix, spec)` to construct `Magi2MXMethod`.
+It checks the requested weight and activation pair against the MX
+policies below before allocating weights or calling MindIE-SD.
+
+| Preview policy | `weight_dtype` | `act_dtype` | Weight source |
+| --- | --- | --- | --- |
+| BF16 or skipped MoE | Omitted | Omitted | BF16, no scales |
+| `mxfp4` | `mxfp4` | `fp4` | Online or serialized |
+| `mxfp8` | `mxfp8` | `fp8` | Online or serialized |
+
+Use the [grouped weight contract](../../feature/quantization.md#grouped-mx-weight-preparation-on-ascend)
+for the last two logical matrix axes `[N, K]`. Local K must be divisible
+by 64. MXFP4 is uint8 `[..., N, K/2]` with E2M1 pairs in Ascend dynamic
+MX order. MXFP8 is float8_e4m3fn `[..., N, K]`. Both use uint8 E8M0
+scales `[..., N, K/32]`, one per 32 consecutive K values. The scale
+axis is flat. SD can view adjacent scales as pairs for its kernels.
+`scale_alg` is 0 for standard MX or 2 for FP4 UOS with maximum 7.25.
+It applies to online W4 preparation and SD's FP4 activation quantizer.
+Use the standard algorithm for FP8 activations. Serialized bytes never
+undergo weight requantization. For either method, first select the
+rank-local rows and columns. Online conversion transposes floating
+expert matrices to logical [N, K] before quantizing. Offline expert
+weights already use that orientation. Row-parallel slicing uses K/2
+for stored W4, K for stored W8, and K/32 for both scale tensors.
+
+### Modality projections
+
+```python
+grouped_linear(x, *, weight, weight_scale, group_sizes, weight_dtype,
+               act_dtype, scale_alg) -> Tensor
+```
+
+- `x` is BF16 `[T, K]` sorted by modality. `group_sizes` is a Python
+  list of G nonnegative lengths summing to T. G is 1 or 3. An empty
+  group consumes no tokens and keeps its original weight index.
+- `weight` and `weight_scale` have leading dimension G. Logical output
+  width N is local to the TP rank. Apply each bias-free linear to its
+  segment. Return `[T, N]`. Omni reduces row-parallel outputs.
+- The linear gate projection can have only 24 output columns before TP.
+  The Q, K and V output rows and their scales are sliced separately.
+
+### Fused multi-head MoE
+
+The BF16 call uses the following arguments. The outputs are separate
+because only the routed branch needs the inverse head exchange.
+
+```python
+out_routed, out_shared = local_moe_ffn(
+    x, topk_probs, topk_indices, num_experts,
+    w_gate=w_gate, w_up=w_up, w_down=w_down,
+    x_shared=x_shared, w_shared_fc1=w_shared_fc1, w_shared_fc2=w_shared_fc2,
+    shared_group_sizes=shared_group_sizes, fused=True,
+)
+```
+
+- `x` and `out_routed` are BF16 `[S, H, 256]`. H is the number of local
+  heads, including any padding. Omni computes FP32 sigmoid scores
+  independently per head. The main or EMA bias affects selection only.
+  The selected unbiased scores are L1-normalized and scaled by 4.9.
+  Pass the resulting FP32 `topk_probs` and int32 `topk_indices` as
+  `[H, S, 6]`, with indices local to each head's 256 experts.
+- BF16 gate/up weights use `[H*E, 256, 1280]`, down uses
+  `[H*E, 1280, 256]`. Pass no MX arguments for this call.
+- `x_shared` and `out_shared` are BF16 `[M, 3072]`. M counts local
+  modality-sorted tokens. S counts tokens after head dispatch and can
+  differ from M. The three sizes are in video, audio, text order and
+  sum to M. Empty groups retain their weight slots. The BF16 kernel
+  requires a nonempty shared input. A routed-only call would disable fusion.
+- Stack the global shared expert first, followed by the three modality
+  banks. BF16 FC1 uses `[4, 2560, 3072]` with alternating gate/up rows,
+  FC2 uses `[4, 3072, 1280]`. Keep these projections unsharded under TP.
+  SD returns their combined result. Add it once after the routed
+  merge projection and its TP reduction.
+- The proposed MX overload `mindiesd.magi2.local_moe_ffn` uses the
+  same inputs and two outputs, plus `weight_dtype`, `act_dtype`,
+  `scale_alg`, `gate_scale`, `up_scale`, `down_scale`,
+  `shared_fc1_scale` and `shared_fc2_scale`. All five banks use
+  the same precision. Use logical [N, K] packing for each MX weight,
+  including gate/up [1280, 256] and down [256, 1280]. Each has
+  its own E8M0 scales. SD quantizes inputs and clamped SwiGLU7
+  outputs internally. It owns token dispatch and weighted aggregation.
+  This extension is a proposal and is absent from !1147.
+
+### Packed MXFP8 attention
+
+```python
+packed_attention(q, k, v, *, cu_seqlens_q, cu_seqlens_k, sink,
+                 softmax_scale, softcap, act_dtype) -> Tensor
+```
+
+Q/K/V arrive in BF16 TND layout after Ulysses exchange. Preview uses
+self-attention with D = 128 and 24 heads before partitioning. The CPU
+int32 cumulative length vectors include the leading zero and final token
+count. Sequences can be uneven and unaligned. Return the query shape.
+Use noncausal attention, `softmax_scale = D**-0.5`, `softcap=-1`
+(disabled), and `act_dtype="fp8"` for MXFP8 Q/K/V. SD owns rotation,
+scales, and any padding correction. Preserve independent sequence
+boundaries. Optional `sink[num_sink, local_query_heads]` adds logits
+with zero values to the softmax denominator. MAGI-2 has no persistent KV cache.
+
+### Validation of BF16 and the proposed MX extension
+
+The BF16 NPU test requires the real kernel. The functional MX stand-in lives in
+`tests/diffusion/models/magi2/mock_mindiesd.py`. The NPU tests inject
+it with pytest. It uses real Ascend MX quantization, matrix multiplication
+and attention operators. Its decomposed execution is unsuitable for SD
+performance measurements. To test serving, bind that single file read-only
+at `<site-packages>/mindiesd/magi2.py` in a disposable test container
+with the installed MindIE-SD package. Remove the mount to test SD itself.
+No production module imports the stand-in.
+
+```bash
+pytest -q tests/diffusion/models/magi2/test_sd_quant_config.py
+pytest -q tests/diffusion/models/magi2/{test_npu_moe,test_sd_mx_npu}.py
+```
+
 ## MAGI-2 TurboVAE on Ascend
 
 Acceleration requires a MindIE-SD build that includes
