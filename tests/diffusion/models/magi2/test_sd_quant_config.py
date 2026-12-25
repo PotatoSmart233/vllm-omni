@@ -179,6 +179,13 @@ def test_strict_offline_load(method, cols, dtype):
     assert loaded == set(weights)
     assert torch.equal(layer.state_dict()[key], weights[key])
     assert torch.equal(gate.view(torch.uint8), weights[weight].view(torch.uint8))
+    for part in (weight, key):
+        original = weights[part]
+        for delta in (-1, 1):
+            weights[part] = original.new_zeros((original.shape[0] + delta, *original.shape[1:]))
+            with pytest.raises(ValueError, match="expert rows"):
+                layer.load_weights(weights.items())
+        weights[part] = original
     with pytest.raises(ValueError, match="requires"):
         layer.load_weights([(weight, weights[weight].bfloat16())])
     with pytest.raises(ValueError, match="uint8"):
@@ -388,6 +395,26 @@ def test_ep_padding_and_empty_rank(method):
     empty = Magi2MultiHeadMoE(cfg, ep_group=Magi2ParallelGroup(None, 4, 3), quant_config=_offline(method), prefix="moe")
     assert not empty.has_real_moe_heads
     assert not empty.ep_slice(source).any()
+
+
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
+def test_offline_ep_weight_and_scale_must_use_same_rows(monkeypatch, method):
+    from vllm_omni.diffusion.models.magi2.layers.native import mh_moe
+
+    group = Magi2ParallelGroup(None, 2, 1)
+    monkeypatch.setattr(mh_moe, "get_magi2_ep_group", lambda: group)
+    layer = _tiny(_offline(method))
+    weights = {k: torch.zeros_like(v) for k, v in layer.state_dict().items()}
+    name = "block.layers.1.mlp.moe_mlp.W_gate"
+    assert weights[name].shape[0] == 4
+    assert layer.load_weights(weights.items()) == set(weights)
+    scale = weights[name + "_scale"]
+    weights[name + "_scale"] = torch.cat((scale, scale + 1))
+    with pytest.raises(ValueError, match="expert rows"):
+        layer.load_weights(reversed(weights.items()))
+    weights[name] = torch.cat((weights[name], weights[name]))
+    assert layer.load_weights(reversed(weights.items())) == set(weights)
+    assert torch.equal(layer.layers[1].mlp.moe_mlp.W_gate_scale, scale + 1)
 
 
 @pytest.mark.parametrize("method,activation", [("mxfp4", "fp4"), ("mxfp8", "fp8")])

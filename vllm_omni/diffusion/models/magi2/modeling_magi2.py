@@ -956,6 +956,7 @@ class Magi2PreviewTransformer(nn.Module):
 
         targets = self.state_dict(keep_vars=True)
         loaded: set[str] = set()
+        expert_rows: dict[str, int] = {}
         mx_modules = {}
         for module_name, module in self.named_modules():
             method = getattr(module, "mx_method", None)
@@ -972,24 +973,26 @@ class Magi2PreviewTransformer(nn.Module):
             if name in loaded:
                 raise ValueError(f"Duplicate MAGI-2 preview checkpoint weight {raw_name!r}")
             target = targets[name]
+            module_name, _, part = name.rpartition(".")
+            owner = mx_modules.get(module_name)
+            is_mx_tensor = owner is not None and part.removesuffix("_scale") in owner.mx_method.shapes
             checkpoint_transform = getattr(target, "checkpoint_weight_transform", None)
             moe = self._moe_for_weight(name)
             if callable(checkpoint_transform):
                 checkpoint_tensor = checkpoint_transform(checkpoint_tensor)
             elif moe is not None and name.endswith(self._EP_SHARDED_SUFFIXES):
+                if is_mx_tensor:
+                    rows = checkpoint_tensor.shape[0] if checkpoint_tensor.ndim else 0
+                    if rows not in (moe.num_heads * moe.num_experts, moe.local_flatten_num_experts):
+                        raise ValueError(f"Invalid expert rows for {name}: got {rows}")
+                    if expert_rows.setdefault(name.removesuffix("_scale"), rows) != rows:
+                        raise ValueError(f"Weight and scale must have matching expert rows for {name}")
                 checkpoint_tensor = moe.ep_slice(checkpoint_tensor)
-            module_name, _, part = name.rpartition(".")
-            owner = mx_modules.get(module_name)
             if owner is not None and part in owner.mx_method.shapes and not owner.mx_method.spec.offline:
                 owner.mx_method.load_online(owner, part, checkpoint_tensor)
                 loaded.update((name, name + "_scale"))
                 continue
-            if (
-                owner is not None
-                and owner.mx_method.spec.offline
-                and part.removesuffix("_scale") in owner.mx_method.shapes
-                and checkpoint_tensor.dtype != target.dtype
-            ):
+            if is_mx_tensor and owner.mx_method.spec.offline and checkpoint_tensor.dtype != target.dtype:
                 raise ValueError(f"Serialized MX tensor {name} requires {target.dtype}, got {checkpoint_tensor.dtype}")
             if tuple(target.shape) != tuple(checkpoint_tensor.shape):
                 raise ValueError(
