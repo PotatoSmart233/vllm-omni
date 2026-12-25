@@ -36,7 +36,6 @@ def _linear(x, weight, scale, weight_dtype, act_dtype, scale_alg):
         kwargs["x2_dtype"] = torch_npu.float4_e2m1fn_x2
         if weight.untyped_storage().nbytes() != weight.numel():
             weight = weight.clone()
-    mixed = weight_dtype == "mxfp4" and act_dtype == "fp8"
     return torch_npu.npu_quant_matmul(
         a,
         weight.T,
@@ -45,13 +44,15 @@ def _linear(x, weight, scale, weight_dtype, act_dtype, scale_alg):
         pertoken_scale=a_scale,
         pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
         output_dtype=torch.bfloat16,
-        group_sizes=[0, 0, 32] if mixed else [1, 1, 32],
+        group_sizes=[1, 1, 32],
         **kwargs,
     )
 
 
 def grouped_linear(x, *, weight, weight_scale, group_sizes, weight_dtype, act_dtype, scale_alg):
     _trace("grouped_linear", weight_dtype, act_dtype)
+    if (weight_dtype, act_dtype) not in (("mxfp4", "fp4"), ("mxfp8", "fp8")):
+        raise ValueError("Expected W4A4 or W8A8")
     return torch.cat(
         [
             _linear(part, weight[i], weight_scale[i], weight_dtype, act_dtype, scale_alg)
@@ -85,7 +86,7 @@ def local_moe_ffn(
 ):
     """Proposed MX extension of MindIE-SD !1147. Both outputs stay BF16."""
     _trace("local_moe_ffn", weight_dtype, act_dtype)
-    if not fused or weight_dtype not in ("mxfp4", "mxfp8"):
+    if not fused or (weight_dtype, act_dtype) not in (("mxfp4", "fp4"), ("mxfp8", "fp8")):
         raise ValueError("Expected fused MX local_moe_ffn")
     if topk_probs.dtype != torch.float32 or topk_indices.dtype != torch.int32:
         raise ValueError("Expected FP32 probabilities and int32 expert indices")
@@ -111,17 +112,6 @@ def local_moe_ffn(
         def project(tokens, weights, scales, bank=bank, args=args):
             w = weights[bank]
             s = scales[bank]
-            if weight_dtype == "mxfp4" and act_dtype == "fp8":
-                sizes = torch.diff(args["group_list"], prepend=args["group_list"].new_zeros(1)).tolist()
-                return grouped_linear(
-                    tokens,
-                    weight=w,
-                    weight_scale=s,
-                    group_sizes=sizes,
-                    weight_dtype=weight_dtype,
-                    act_dtype=act_dtype,
-                    scale_alg=scale_alg,
-                )
             a, a_scale = _quant(tokens, act_dtype, scale_alg)
             if act_dtype == "fp4":
                 w = w.clone()

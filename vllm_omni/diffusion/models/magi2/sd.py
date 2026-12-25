@@ -51,7 +51,7 @@ class Magi2MXMethod(QuantizeMethodBase):
     """Allocate packed shards directly and convert floating rows as they arrive."""
 
     def __init__(self, spec: GroupedMXWeightSpec, op: str) -> None:
-        if (spec.method, spec.act_quant) not in (("mxfp4", "fp4"), ("mxfp4", "fp8"), ("mxfp8", "fp8")):
+        if (spec.method, spec.act_quant) not in (("mxfp4", "fp4"), ("mxfp8", "fp8")):
             raise NotImplementedError(
                 f"MAGI-2 {op} does not support {spec.method} weights with {spec.act_quant} activations"
             )
@@ -61,8 +61,7 @@ class Magi2MXMethod(QuantizeMethodBase):
 
     def create_weights(self, layer: nn.Module, name: str, shape: tuple[int, ...], device=None) -> None:
         data_shape, scale_shape = self.spec.storage_shapes(shape)
-        dtype = torch.uint8 if self.spec.method == "mxfp4" else torch.float8_e4m3fn
-        data = torch.empty(data_shape, dtype=dtype, device=device)
+        data = torch.empty(data_shape, dtype=self.spec.weight_dtype, device=device)
         scale = torch.empty(scale_shape, dtype=torch.uint8, device=device)
         layer.register_parameter(name, nn.Parameter(data, requires_grad=False))
         layer.register_parameter(name + "_scale", nn.Parameter(scale, requires_grad=False))

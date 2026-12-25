@@ -43,14 +43,13 @@ vLLM-Omni provides two quantization methods with different scale structures:
 
 ## Grouped MXFP4 on Ascend
 
-For grouped layers, `mxfp4` selects W4A4 by default. The `w4a8_mxfp4`
-preset selects the same MXFP4 weight format with `act_quant="fp8"`.
-The model layer decides which combinations it supports. Both policies
-accept floating weights or a packed checkpoint marked
-`is_checkpoint_mxfp4_serialized=true`. Grouped layers do not support
-C7, Smooth scales or step/layer fallback. The W4A8 preset requires a
-grouped layer. See [grouped weight preparation](../../design/feature/quantization.md#grouped-mx-weight-preparation-on-ascend)
-for the integration contract.
+Grouped layers use `mxfp4` for W4A4. With floating weights, Omni
+quantizes each local BF16 or FP16 shard at load time. For offline
+loading, set `is_checkpoint_mxfp4_serialized=true` and provide packed
+uint8 weights with their uint8 E8M0 scales. C7, Smooth scales and
+step/layer fallback are unsupported for grouped layers.
+See [grouped weight preparation](../../design/feature/quantization.md#grouped-mx-weight-preparation-on-ascend)
+for the W4A4 and W8A8 storage contracts.
 
 ## MAGI-2 Preview on Ascend 950
 
@@ -64,23 +63,33 @@ and excluded from production. MindIE-SD 3.3.4 lacks both interfaces.
 For W4A4F8, add both options to the Preview launch command.
 
 ```bash
---diffusion-quantization-config '{"quant_method":"mxfp4","act_quant":"fp4"}' \
+--diffusion-quantization-config '{"quant_method":"mxfp4"}' \
 --diffusion-kv-cache-dtype mxfp8
 ```
 
 The first option selects MXFP4 weights and activations on grouped
 projections, routed experts and shared experts. The second requests MXFP8 packed
-attention. Use `w4a8_mxfp4` for FP8 activations with the same W4 storage
-or `mxfp8` for online W8A8. The text encoder, VAE and router keep their
-original precision. Only the Preview transformer is quantized.
+attention. For W8A8 projections and experts, select `mxfp8`.
+The text encoder, VAE and router keep their original precision.
+Only the Preview transformer is quantized.
 
-The loader reads `preview/config.json`. For serialized W4 weights, set
-`is_checkpoint_mxfp4_serialized` to `true` in `quantization_config`.
-The original Preview `w4a8_mxfp4` export uses the same packed FP4 bytes.
-An explicit W4A4 request overrides its runtime activation selection and
-preserves checkpoint scale and layer metadata. Without an override the
-export uses W4A8. With floating weights Omni quantizes each local shard
-at load time. Use full paths in `ignored_layers`. To keep a fused FFN
+The loader reads `quantization_config` in `preview/config.json`.
+Use one of the following policies. K is the rank-local input width.
+
+| Policy | Online from BF16/FP16 | Offline from pre-quantized weights |
+| --- | --- | --- |
+| W4A4 | `{"quant_method":"mxfp4"}` | `{"quant_method":"mxfp4","is_checkpoint_mxfp4_serialized":true}` |
+| W8A8 | `{"quant_method":"mxfp8"}` | `{"quant_method":"mxfp8","is_checkpoint_mxfp8_serialized":true}` |
+
+Online loading quantizes each local shard once after sharding. Offline
+loading requires packed uint8 W4 with width K/2 or float8_e4m3fn W8
+with width K. Supply the corresponding uint8 E8M0 scales with width
+K/32 in both cases. Use the logical [N, K] orientation for serialized
+experts. The original Preview W4 export label `w4a8_mxfp4` is read
+only as serialized W4 metadata. It loads as W4A4, without changing
+the file or re-encoding its weights. It cannot be selected at runtime.
+
+Use full paths in `ignored_layers`. To keep a fused FFN
 in BF16, list all five modules under the same prefix (for example,
 `transformer.block.layers.2.mlp.`) and store them in BF16. These are
 `moe_mlp`, `shared_expert_fc1`, `shared_expert_fc2`,
@@ -90,7 +99,7 @@ Split and merge projections can be configured independently through
 `ignored_layers`. Use a single transformer policy. Nested
 `transformer.*` component overrides and MXFP8 attention skip selectors
 for steps or layers are rejected at startup.
-C7, Smooth, fallback schedules, serialized MXFP8 and AllGather mmap
+C7, Smooth, fallback schedules and AllGather mmap
 offload are unsupported for this integration.
 
 ### Two-device W4A4F8 experiment with the test backend
@@ -141,7 +150,7 @@ Python 3.12.13. Adjust the MindIE-SD mount destination for other images.
     -e VLLM_USE_BREAKABLE_CUDAGRAPH=0 -e VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600 \
     -e PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
     -e 'STAGE={"0":{"pin_cpu_memory":false}}' \
-    -e 'MX={"quant_method":"mxfp4","is_checkpoint_mxfp4_serialized":true,"act_quant":"fp4"}' \
+    -e 'MX={"quant_method":"mxfp4","is_checkpoint_mxfp4_serialized":true}' \
     --entrypoint /bin/bash "$image" -c '
       source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || source /usr/local/Ascend/cann/set_env.sh
       export PYTHONPATH="/work:$PYTHONPATH"
@@ -737,7 +746,6 @@ omni = Omni(model="/path/to/Wan2.2-T2V-A14B-MXFP4-DualScale")
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
 | `method` | str | — | `"mxfp4"` |
-| `act_quant` | str | `"fp4"` | Activation format for [grouped MXFP4 on Ascend](#grouped-mxfp4-on-ascend). The `w4a8_mxfp4` preset sets `"fp8"` |
 | `mxfp4_recipe` | str | `"default"` | `"default"` for OCP/UOS, or `"mxfp4_c7"` for native C7 on Ascend with floating merged weights; see [Native C7](#native-c7-on-ascend) |
 | `mxfp4_scale_alg` | int | `0` | Default recipe: `0` OCP MX, `2` UOS (`Qmax=7.25`, NPU only). Online: W4 and A4; offline: A4 only. C7 requires `0`; A8 remains OCP MXFP8 |
 | `is_checkpoint_mxfp4_serialized` | bool | `false` | Load pre-quantized single-scale weights and scales; declared in checkpoint `config.json` |

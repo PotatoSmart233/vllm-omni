@@ -162,8 +162,8 @@ class Magi2GroupedLinear(nn.Module):
     def shard_checkpoint_weight(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
         """Convert the released grouped weight into this TP rank's shard."""
 
-        offline = self.mx_method is not None and self.mx_method.spec.offline
-        return self._shard_rows(checkpoint_tensor, 2 if offline else 1)
+        spec = self.mx_method.spec if self.mx_method is not None else None
+        return self._shard_rows(checkpoint_tensor, spec.pack_factor if spec is not None and spec.offline else 1)
 
     def shard_checkpoint_scale(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
         return self._shard_rows(checkpoint_tensor, 32)

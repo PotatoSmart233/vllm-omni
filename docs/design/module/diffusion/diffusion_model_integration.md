@@ -202,8 +202,7 @@ policies below before allocating weights or calling MindIE-SD.
 | --- | --- | --- | --- |
 | BF16 or skipped MoE | Omitted | Omitted | BF16, no scales |
 | `mxfp4` | `mxfp4` | `fp4` | Online or serialized |
-| `w4a8_mxfp4` | `mxfp4` | `fp8` | Online or serialized |
-| `mxfp8` | `mxfp8` | `fp8` | Online |
+| `mxfp8` | `mxfp8` | `fp8` | Online or serialized |
 
 Use the [grouped weight contract](../../feature/quantization.md#grouped-mx-weight-preparation-on-ascend)
 for the last two logical matrix axes `[N, K]`. Local K must be divisible
@@ -214,7 +213,11 @@ axis is flat. SD can view adjacent scales as pairs for its kernels.
 `scale_alg` is 0 for standard MX or 2 for FP4 UOS with maximum 7.25.
 It applies to online W4 preparation and SD's FP4 activation quantizer.
 Use the standard algorithm for FP8 activations. Serialized bytes never
-undergo weight requantization.
+undergo weight requantization. For either method, first select the
+rank-local rows and columns. Online conversion transposes floating
+expert matrices to logical [N, K] before quantizing. Offline expert
+weights already use that orientation. Row-parallel slicing uses K/2
+for stored W4, K for stored W8, and K/32 for both scale tensors.
 
 ### Modality projections
 

@@ -428,12 +428,12 @@ def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root:
     preview_config_path = Path(checkpoint_root) / "preview" / "config.json"
     if preview_config_path.is_file():
         disk_config = json.loads(preview_config_path.read_text()).get("quantization_config")
+    # The original Preview export labels packed W4 bytes with its old activation
+    # policy. Only translate serialized checkpoint metadata, never a runtime option.
     if (
-        isinstance(component_config, DiffusionMXFP4Config)
-        and component_config.act_quant == "fp4"
-        and isinstance(disk_config, dict)
-        and disk_config.get("is_checkpoint_mxfp4_serialized") is True
+        isinstance(disk_config, dict)
         and disk_config.get("quant_method") == "w4a8_mxfp4"
+        and disk_config.get("is_checkpoint_mxfp4_serialized") is True
         and disk_config.get("act_quant", "fp8") == "fp8"
     ):
         disk_config = dict(disk_config, quant_method="mxfp4", act_quant="fp4")

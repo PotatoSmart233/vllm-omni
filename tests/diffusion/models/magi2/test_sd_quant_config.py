@@ -20,6 +20,7 @@ from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHead
 from vllm_omni.diffusion.models.magi2.layers.npu.mh_moe import Magi2MultiHeadMoE
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 from vllm_omni.diffusion.models.magi2.sd import check_bf16_local_moe_ffn
+from vllm_omni.platforms.npu.quant import mx_weight
 from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
 from vllm_omni.quantization import mxfp4_config, mxfp8_config
 from vllm_omni.quantization.factory import build_quant_config
@@ -37,8 +38,8 @@ def platform(monkeypatch):
     return fake
 
 
-def _offline(**kwargs):
-    return build_quant_config("mxfp4", is_checkpoint_mxfp4_serialized=True, **kwargs)
+def _offline(method="mxfp4", **kwargs):
+    return build_quant_config(method, **{f"is_checkpoint_{method}_serialized": True}, **kwargs)
 
 
 def _tiny(quant):
@@ -61,31 +62,43 @@ def _tiny(quant):
     return model.Magi2PreviewTransformer(cfg, quant_config=quant, kv_quant_dtype="mxfp8")
 
 
-def test_resolve_serialized_preview(tmp_path):
+@pytest.mark.parametrize("export,method", [("mxfp4", "mxfp4"), ("mxfp8", "mxfp8"), ("w4a8_mxfp4", "mxfp4")])
+def test_resolve_serialized_preview(tmp_path, export, method):
     path = tmp_path / "preview/config.json"
     path.parent.mkdir()
     disk = {
-        "quant_method": "w4a8_mxfp4",
-        "act_quant": "fp8",
-        "is_checkpoint_mxfp4_serialized": True,
+        "quant_method": export,
+        f"is_checkpoint_{method}_serialized": True,
         "ignored_layers": ["transformer.block.layers.0.attention.linear_g"],
     }
+    if export != method:
+        disk["act_quant"] = "fp8"
     path.write_text(json.dumps({"quantization_config": disk}))
     od = SimpleNamespace(quantization_config=None)
-    assert pipeline._resolve_magi2_quant_config(od, tmp_path).act_quant == "fp8"
-    od.quantization_config = build_quant_config({"transformer": {"method": "mxfp4"}, "default": None})
-    config = pipeline._resolve_magi2_quant_config(od, tmp_path)
-    assert config.is_checkpoint_mxfp4_serialized and config.act_quant == "fp4"
-    assert config.ignored_layers == disk["ignored_layers"]
-    layer = Magi2GroupedLinear(128, 128, quant_config=config, prefix="transformer.proj")
-    assert layer.mx_method.spec == GroupedMXWeightSpec("mxfp4", offline=True, act_quant="fp4")
+    for active in (None, build_quant_config({"transformer": {"method": method}, "default": None})):
+        od.quantization_config = active
+        config = pipeline._resolve_magi2_quant_config(od, tmp_path)
+        assert config.ignored_layers == disk["ignored_layers"]
+        layer = Magi2GroupedLinear(128, 128, quant_config=config, prefix="transformer.proj")
+        assert layer.mx_method.spec == GroupedMXWeightSpec(method, offline=True)
+        assert layer.mx_method.spec.act_quant == ("fp4" if method == "mxfp4" else "fp8")
     assert json.loads(path.read_text())["quantization_config"] == disk
-    od.quantization_config = build_quant_config("mxfp8")
+    od.quantization_config = build_quant_config("mxfp8" if method == "mxfp4" else "mxfp4")
     with pytest.raises(ValueError, match="quant_method"):
         pipeline._resolve_magi2_quant_config(od, tmp_path)
     od.quantization_config = build_quant_config({"transformer": None, "default": "mxfp8"})
     with pytest.raises(ValueError, match="disabled"):
         pipeline._resolve_magi2_quant_config(od, tmp_path)
+
+
+@pytest.mark.parametrize("serialized", [False, "true"])
+def test_preview_legacy_export_requires_serialized_weights(tmp_path, serialized):
+    path = tmp_path / "preview/config.json"
+    path.parent.mkdir()
+    disk = {"quant_method": "w4a8_mxfp4", "is_checkpoint_mxfp4_serialized": serialized}
+    path.write_text(json.dumps({"quantization_config": disk}))
+    with pytest.raises(ValueError, match="Unknown quantization method"):
+        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=None), tmp_path)
 
 
 @pytest.mark.parametrize("override", [None, {"method": "mxfp8"}])
@@ -123,7 +136,8 @@ def test_reject_unsupported(platform, tmp_path):
         pipeline._resolve_kv_quant_dtype(od)
 
 
-def test_tp_qkv_and_row_shards():
+@pytest.mark.parametrize("method,width,dtype", [("mxfp4", 64, torch.uint8), ("mxfp8", 128, torch.float8_e4m3fn)])
+def test_tp_qkv_and_row_shards(method, width, dtype):
     tp = Magi2ParallelGroup(None, 2, 1)
     qkv = Magi2GroupedLinear(
         128,
@@ -132,38 +146,89 @@ def test_tp_qkv_and_row_shards():
         parallel_mode="column",
         qkv_splits=(8, 4, 4),
         tp_group=tp,
-        quant_config=_offline(),
+        quant_config=_offline(method),
         prefix="qkv",
     )
     row = Magi2GroupedLinear(
-        128, 16, num_experts=2, parallel_mode="row", tp_group=tp, quant_config=_offline(), prefix="row"
+        128, 16, num_experts=2, parallel_mode="row", tp_group=tp, quant_config=_offline(method), prefix="row"
     )
-    for name, width in (("weight", 64), ("weight_scale", 4)):
-        tensor = torch.arange(32 * width).reshape(32, width).to(torch.uint8)
-        cols = getattr(qkv, name).checkpoint_weight_transform(tensor)
-        assert torch.equal(cols, tensor.view(2, 16, width)[:, [4, 5, 6, 7, 10, 11, 14, 15]].reshape(-1, width))
-        assert torch.equal(getattr(row, name).checkpoint_weight_transform(tensor), tensor[:, width // 2 :])
+    for name, cols, kind in (("weight", width, dtype), ("weight_scale", 4, torch.uint8)):
+        data = torch.arange(32 * cols).reshape(32, cols).to(torch.uint8)
+        tensor = data.view(kind)
+        shard = getattr(qkv, name).checkpoint_weight_transform(tensor)
+        expected = data.view(2, 16, cols)[:, [4, 5, 6, 7, 10, 11, 14, 15]].reshape(-1, cols)
+        assert torch.equal(shard.view(torch.uint8), expected)
+        shard = getattr(row, name).checkpoint_weight_transform(tensor)
+        assert torch.equal(shard.view(torch.uint8), data[:, cols // 2 :])
 
 
-def test_strict_offline_load():
+@pytest.mark.parametrize("method,cols,dtype", [("mxfp4", 32, torch.uint8), ("mxfp8", 64, torch.float8_e4m3fn)])
+def test_strict_offline_load(method, cols, dtype):
     name = "transformer.block.layers.0.attention.linear_g"
-    layer = _tiny(_offline(ignored_layers=[name]))
+    layer = _tiny(_offline(method, ignored_layers=[name]))
     assert layer.block.layers[0].attention.linear_g.mx_method is None
-    assert layer.block.layers[1].mlp.moe_mlp.W_gate.shape == (8, 256, 32)
+    gate = layer.block.layers[1].mlp.moe_mlp.W_gate
+    assert gate.shape == (8, 256, cols) and gate.dtype == dtype
     assert layer.block.layers[1].mlp.moe_mlp.W_down_scale.shape == (8, 64, 8)
     weights = {k: torch.zeros_like(v) for k, v in layer.state_dict().items()}
     key = "block.layers.1.mlp.moe_mlp.W_up_scale"
     weights[key].fill_(125)
+    weight = "block.layers.1.mlp.moe_mlp.W_gate"
+    weights[weight].view(torch.uint8).random_(0, 256)
     loaded = layer.load_weights(("transformer." + k, v) for k, v in reversed(weights.items()))
     assert loaded == set(weights)
     assert torch.equal(layer.state_dict()[key], weights[key])
+    assert torch.equal(gate.view(torch.uint8), weights[weight].view(torch.uint8))
+    with pytest.raises(ValueError, match="requires"):
+        layer.load_weights([(weight, weights[weight].bfloat16())])
     with pytest.raises(ValueError, match="uint8"):
         layer.load_weights([(key, weights[key].float())])
     weights.pop(key)
     with pytest.raises(ValueError, match="missing"):
         layer.load_weights(weights.items())
     with pytest.raises(ValueError, match="ignored_layers"):
-        _tiny(_offline(ignored_layers=["block.layers.0.attention.linear_g"]))
+        _tiny(_offline(method, ignored_layers=["block.layers.0.attention.linear_g"]))
+
+
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
+def test_online_to_serialized_roundtrip(monkeypatch, tmp_path, method):
+    # Keep actual TP/EP loading, transposition and shape checks. Replace only
+    # the device-specific conversion with deterministic bytes on CPU.
+    def quantize(flat, *args, **kwargs):
+        rows, k = flat.shape
+        raw = flat.contiguous().view(torch.uint8)[:, 1::2]
+        if method == "mxfp4":
+            data = raw[:, ::2].contiguous()
+        else:
+            data = raw.contiguous().view(torch.float8_e4m3fn)
+        return data, raw[:, ::32].contiguous().view(rows, k // 32)
+
+    npu = Mock()
+    npu.npu_dynamic_mx_quant.side_effect = quantize
+    experts = Mock()
+    experts.quantize_expert_weight.side_effect = quantize
+    monkeypatch.setitem(sys.modules, "torch_npu", npu)
+    monkeypatch.setitem(sys.modules, "vllm_omni.platforms.npu.layers.moe.expert_weight_quantization", experts)
+    monkeypatch.setattr(mx_weight, "is_a5", lambda device: True)
+    reference = _tiny(None)
+    floating = reference.state_dict()
+    for x in floating.values():
+        if x.is_floating_point():
+            x.normal_()
+    online = _tiny(build_quant_config(method))
+    assert online.load_weights(floating.items()) == set(online.state_dict())
+    kernel = npu.npu_dynamic_mx_quant if method == "mxfp4" else experts.quantize_expert_weight
+    assert kernel.call_count == sum(len(m.mx_method.shapes) for m in online.modules() if getattr(m, "mx_method", None))
+    path = tmp_path / "mx.pt"
+    torch.save(online.state_dict(), path)
+    kernel.reset_mock()
+    offline = _tiny(_offline(method))
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    assert offline.load_weights(reversed(saved.items())) == set(saved)
+    kernel.assert_not_called()
+    for name, tensor in offline.state_dict().items():
+        assert tensor.dtype == saved[name].dtype
+        assert torch.equal(tensor.contiguous().view(torch.uint8), saved[name].contiguous().view(torch.uint8)), name
 
 
 def _inputs():
@@ -173,7 +238,7 @@ def _inputs():
     return x, ModalityDispatcher(torch.tensor([0, 0, 2, 2, 2]), 3)
 
 
-@pytest.mark.parametrize("precision", ["mxfp4", "w4a8_mxfp4", "mxfp8"])
+@pytest.mark.parametrize("precision", ["mxfp4", "mxfp8"])
 def test_sd_only_moe(monkeypatch, precision):
     layer = _tiny(build_quant_config(precision)).layers[1].mlp
     moe = layer.moe_mlp
@@ -191,7 +256,7 @@ def test_sd_only_moe(monkeypatch, precision):
     args, kw = backend.local_moe_ffn.call_args
     assert args[0].shape == (5, 2, 64)
     assert kw["act_dtype"] == ("fp4" if precision == "mxfp4" else "fp8")
-    assert kw["weight_dtype"] == ("mxfp8" if precision == "mxfp8" else "mxfp4")
+    assert kw["weight_dtype"] == precision
     assert kw["fused"] is True and "router_weight" not in kw
     assert kw["num_experts"] == 4 and kw["topk_indices"].dtype == torch.int32
     assert (kw["topk_indices"].sort().values == torch.tensor([1, 3])).all()
@@ -311,24 +376,22 @@ def test_mxfp8_sd_boundary(monkeypatch):
     assert kw["cu_seqlens_q"] is cu and kw["sink"] is sink and kw["act_dtype"] == "fp8"
 
 
-def test_ep_padding_and_empty_rank():
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
+def test_ep_padding_and_empty_rank(method):
     cfg = Magi2MultiHeadMoEConfig(192, 3, 2, 1, 128, torch.bfloat16)
-    layer = Magi2MultiHeadMoE(cfg, ep_group=Magi2ParallelGroup(None, 2, 1), quant_config=_offline(), prefix="moe")
+    layer = Magi2MultiHeadMoE(cfg, ep_group=Magi2ParallelGroup(None, 2, 1), quant_config=_offline(method), prefix="moe")
     for param in (layer.W_gate, layer.W_gate_scale, layer.W_down, layer.W_down_scale):
         source = torch.arange(6, dtype=torch.uint8).view(6, 1, 1).expand(6, *param.shape[1:])
-        local = layer.ep_slice(source)
+        local = layer.ep_slice(source.view(param.dtype)).view(torch.uint8)
         assert local.shape == param.shape
         assert local[:, 0, 0].tolist() == [4, 5, 0, 0]
-    empty = Magi2MultiHeadMoE(cfg, ep_group=Magi2ParallelGroup(None, 4, 3), quant_config=_offline(), prefix="moe")
+    empty = Magi2MultiHeadMoE(cfg, ep_group=Magi2ParallelGroup(None, 4, 3), quant_config=_offline(method), prefix="moe")
     assert not empty.has_real_moe_heads
     assert not empty.ep_slice(source).any()
 
 
-@pytest.mark.parametrize(
-    "method,weight,activation",
-    [("mxfp4", "mxfp4", "fp4"), ("w4a8_mxfp4", "mxfp4", "fp8"), ("mxfp8", "mxfp8", "fp8")],
-)
-def test_grouped_linear_sd_precision(monkeypatch, method, weight, activation):
+@pytest.mark.parametrize("method,activation", [("mxfp4", "fp4"), ("mxfp8", "fp8")])
+def test_grouped_linear_sd_precision(monkeypatch, method, activation):
     layer = Magi2GroupedLinear(128, 128, quant_config=build_quant_config(method), prefix="proj")
     backend = Mock()
     monkeypatch.setitem(sys.modules, "mindiesd.magi2", backend)
@@ -338,16 +401,17 @@ def test_grouped_linear_sd_precision(monkeypatch, method, weight, activation):
     backend.grouped_linear.assert_called_once()
     args, kwargs = backend.grouped_linear.call_args
     assert args[0] is x
-    assert (kwargs["weight_dtype"], kwargs["act_dtype"]) == (weight, activation)
+    assert (kwargs["weight_dtype"], kwargs["act_dtype"]) == (method, activation)
 
 
-def test_magi2_layers_reject_unsupported_precision_pair():
-    spec = GroupedMXWeightSpec("mxfp8", act_quant="fp4")
+@pytest.mark.parametrize("method,act", [("mxfp4", "fp8"), ("mxfp8", "fp4")])
+def test_magi2_layers_reject_unsupported_precision_pair(method, act):
+    spec = Mock(spec=GroupedMXWeightSpec, method=method, act_quant=act)
     linear = Magi2GroupedLinear(128, 128)
     moe = Magi2MultiHeadMoE(Magi2MultiHeadMoEConfig(128, 2, 4, 2, 256, torch.bfloat16))
-    with pytest.raises(NotImplementedError, match="grouped_linear.*mxfp8.*fp4"):
+    with pytest.raises(NotImplementedError, match=f"grouped_linear.*{method}.*{act}"):
         linear.create_grouped_quant_method("proj", spec)
-    with pytest.raises(NotImplementedError, match="local_moe_ffn.*mxfp8.*fp4"):
+    with pytest.raises(NotImplementedError, match=f"local_moe_ffn.*{method}.*{act}"):
         moe.create_grouped_quant_method("moe", spec)
 
 

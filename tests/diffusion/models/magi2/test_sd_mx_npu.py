@@ -29,7 +29,7 @@ def mock_sd(monkeypatch):
     monkeypatch.setitem(sys.modules, "mindiesd.magi2", mock_mindiesd)
 
 
-@pytest.mark.parametrize("method", ["mxfp4", "mxfp8", "w4a8_mxfp4"])
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
 @torch.no_grad()
 def test_mx_forward(method):
     config = build_quant_config(method)
@@ -59,7 +59,7 @@ def test_packed_mxfp8_sink():
     assert (out.cpu().float() - ref.float()).norm() / ref.float().norm() < 0.1
 
 
-@pytest.mark.parametrize("method", ["mxfp4", "w4a8_mxfp4", "mxfp8"])
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
 @torch.no_grad()
 def test_local_moe_ffn_roundtrip(method):
     torch.manual_seed(30)
@@ -95,13 +95,12 @@ def test_local_moe_ffn_roundtrip(method):
     shared_x = torch.randn_like(x)
     dispatcher = ModalityDispatcher(torch.tensor([0] * 13 + [2] * 19, device="npu"), 3)
     output, shared = online.layers[0].mlp.run_experts(shared_x, x, dispatcher)
-    if method != "mxfp8":
-        offline = Magi2PreviewTransformer(
-            config, quant_config=build_quant_config(method, is_checkpoint_mxfp4_serialized=True)
-        ).to("npu")
-        offline.load_weights(reversed(list(online.state_dict().items())))
-        actual = offline.layers[0].mlp.run_experts(shared_x, x, dispatcher)
-        torch.testing.assert_close(actual, (output, shared), atol=0, rtol=0)
+    offline = Magi2PreviewTransformer(
+        config, quant_config=build_quant_config(method, **{f"is_checkpoint_{method}_serialized": True})
+    ).to("npu")
+    offline.load_weights(reversed(list(online.state_dict().items())))
+    actual = offline.layers[0].mlp.run_experts(shared_x, x, dispatcher)
+    torch.testing.assert_close(actual, (output, shared), atol=0, rtol=0)
 
     ref_layer = ref.layers[0].mlp
     native = NativeMoE(expert.config)

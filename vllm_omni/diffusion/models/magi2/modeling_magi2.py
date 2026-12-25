@@ -984,8 +984,13 @@ class Magi2PreviewTransformer(nn.Module):
                 owner.mx_method.load_online(owner, part, checkpoint_tensor)
                 loaded.update((name, name + "_scale"))
                 continue
-            if target.dtype == torch.uint8 and checkpoint_tensor.dtype != torch.uint8:
-                raise ValueError(f"Serialized MXFP4 requires uint8 weights and scales for {name}")
+            if (
+                owner is not None
+                and owner.mx_method.spec.offline
+                and part.removesuffix("_scale") in owner.mx_method.shapes
+                and checkpoint_tensor.dtype != target.dtype
+            ):
+                raise ValueError(f"Serialized MX tensor {name} requires {target.dtype}, got {checkpoint_tensor.dtype}")
             if tuple(target.shape) != tuple(checkpoint_tensor.shape):
                 raise ValueError(
                     f"MAGI-2 weight {name!r} has shape {tuple(checkpoint_tensor.shape)}, expected {tuple(target.shape)}"
