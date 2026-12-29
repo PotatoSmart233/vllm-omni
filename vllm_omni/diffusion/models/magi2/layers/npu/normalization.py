@@ -14,6 +14,8 @@ from ..native.normalization import MultiModalityRMSNorm as NativeMultiModalityRM
 class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
     """Adapt zero-delta modality weights without adding checkpoint state."""
 
+    use_bf16_input = False
+
     def forward(
         self,
         tensor: torch.Tensor,
@@ -24,9 +26,10 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
 
         import torch_npu
 
-        original_dtype = tensor.dtype
-        compute = tensor.float()
-        weights = (self.weight.view(self.num_modality, self.dim) + 1.0).to(compute.dtype)
+        out_dtype = self.out_dtype or tensor.dtype
+        fused_bf16 = self.use_bf16_input and tensor.dtype == torch.bfloat16 and out_dtype == torch.bfloat16
+        compute = tensor if fused_bf16 else tensor.float()
+        weights = (self.weight.view(self.num_modality, self.dim) + 1.0).float()
         if self.num_modality == 1:
             result = torch_npu.npu_rms_norm(compute, gamma=weights[0], epsilon=self.eps)[0]
         else:
@@ -38,7 +41,29 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
                 for index, part in enumerate(inputs)
             ]
             result = modality_dispatcher.undispatch(*outputs)
-        return result.to(self.out_dtype or original_dtype)
+        return result.to(out_dtype)
+
+    @staticmethod
+    def forward_sorted(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        sizes: list[int],
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Apply the supplied scales to sorted rows without expanding weights per token."""
+        import torch_npu
+
+        weights = weight.view(-1, x.shape[-1]).float()
+        if not x.shape[0]:
+            return x.to(out_dtype)
+        if len(weights) == 1:
+            return torch_npu.npu_rms_norm(x.float(), gamma=weights[0], epsilon=eps)[0].to(out_dtype)
+        out = torch.empty(x.shape, dtype=out_dtype, device=x.device)
+        for rows, target, gamma in zip(x.split(sizes), out.split(sizes), weights, strict=True):
+            if rows.shape[0]:
+                target.copy_(torch_npu.npu_rms_norm(rows.float(), gamma=gamma, epsilon=eps)[0])
+        return out
 
 
 __all__ = ["MultiModalityRMSNorm"]

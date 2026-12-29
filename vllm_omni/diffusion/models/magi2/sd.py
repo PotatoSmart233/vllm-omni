@@ -42,7 +42,7 @@ def check_bf16_local_moe_ffn() -> None:
     except RuntimeError as exc:
         raise RuntimeError(
             "MAGI-2 Preview BF16 requires the MindIE-SD !1147 build with local_moe_ffn. "
-            "See recipes/SandAI/MAGI-2-preview-NPU.md for the Ascend 950 setup."
+            "See recipes/SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md for the Ascend 950 setup."
         ) from exc
     error = check()
     if error is not None:

@@ -11,14 +11,14 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_omni.diffusion.models.magi2 import attention, sd
 from vllm_omni.diffusion.models.magi2 import modeling_magi2 as model
 from vllm_omni.diffusion.models.magi2 import pipeline_magi2 as pipeline
-from vllm_omni.diffusion.models.magi2 import sd
 from vllm_omni.diffusion.models.magi2.attention import VarlenHandler, packed_attention_with_sink
 from vllm_omni.diffusion.models.magi2.common_layers import Magi2GroupedLinear
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2MoEConfig, Magi2PreviewConfig
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHeadMoEConfig
-from vllm_omni.diffusion.models.magi2.layers.npu.mh_moe import Magi2MultiHeadMoE
+from vllm_omni.diffusion.models.magi2.layers.npu.preview_mh_moe import Magi2MultiHeadMoE
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 from vllm_omni.diffusion.models.magi2.sd import check_bf16_local_moe_ffn
 from vllm_omni.platforms.npu.quant import mx_weight
@@ -393,6 +393,34 @@ def test_sp_keeps_shared_tokens_local(monkeypatch):
     assert args[0] is remote and kw["topk_probs"].shape == (2, 9, 2)
     assert shared is x and kw["x_shared"] is x and kw["shared_group_sizes"] == [2, 0, 3]
     restore.assert_called_once_with(remote, [5, 4])
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_ulysses_preserves_mxfp8_policy(monkeypatch, overlap):
+    options = attention.Magi2NpuOptions(ulysses_overlap=overlap)
+    kernel = attention.Magi2PackedAttentionKernel(-1.0, options, kv_quant_dtype="mxfp8")
+    q = torch.randn(8, 4, 64, dtype=torch.bfloat16)
+    group = Magi2ParallelGroup(None, 1, 0)
+    monkeypatch.setattr(attention, "get_magi2_ulysses_group", lambda: group)
+    monkeypatch.setattr(attention, "_overlap_layout", lambda *a, **kw: ("test",) if overlap else None)
+    monkeypatch.setattr(attention, "_OVERLAP_VALIDATED", {("test",)})
+    monkeypatch.setattr(attention, "_OVERLAP_BAD_LAYOUTS", set())
+    plain = Mock(return_value=q)
+    chunked = Mock(return_value=q)
+    monkeypatch.setattr(attention, "_ulysses_packed_attention_plain", plain)
+    monkeypatch.setattr(attention, "_ulysses_packed_attention_overlap", chunked)
+    metadata = SimpleNamespace(extra={"magi2_varlen": VarlenHandler(None, None), "magi2_split_sizes": [8]})
+    assert kernel(q, q, q, metadata) is q
+    assert plain.call_args.kwargs["mxfp8"] is True
+    if overlap:
+        assert chunked.call_args.kwargs["mxfp8"] is True
+        assert chunked.call_args.kwargs["chunks"] == 2
+        assert len(attention._OVERLAP_VALIDATED) == 2
+        assert kernel(q, q, q, metadata) is q
+        assert plain.call_count == 1
+        assert chunked.call_count == 2
+    else:
+        chunked.assert_not_called()
 
 
 def test_mxfp8_sd_boundary(monkeypatch):

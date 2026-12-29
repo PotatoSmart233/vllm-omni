@@ -148,6 +148,7 @@ class Magi2Attention(nn.Module):
             disable_kv_quant=True,
             custom_attention=Magi2PackedAttentionKernel(
                 config.attention_softcap,
+                config.npu,
                 kv_quant_dtype=kv_quant_dtype,
             ),
         )
@@ -828,6 +829,10 @@ class Magi2PreviewTransformer(nn.Module):
         self.pre_adapter = Magi2PreAdapter(self.config)
         self.post_adapter = Magi2PostAdapter(self.config)
         self.block = Magi2TransformerBlock(self.config, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype)
+        if self.config.npu.rms_norm_bf16:
+            for module in self.modules():
+                if isinstance(module, MultiModalityRMSNorm):
+                    module.use_bf16_input = True
         # SP doubles as MAGI's MoE-head parallel axis. These modules therefore
         # contain different checkpoint slices on each SP rank and must remain
         # rank-local while HSDP shards the replicated parameters around them.

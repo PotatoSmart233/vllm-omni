@@ -56,7 +56,7 @@ for the W4A4 and W8A8 storage contracts.
 
 BF16 requires the Ascend 950 fused `local_moe_ffn` from MindIE-SD !1147.
 See the BF16 setup and smoke test in
-`recipes/SandAI/MAGI-2-preview-NPU.md` on this branch.
+`recipes/SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md` on this branch.
 The [SD integration contract](../../design/module/diffusion/diffusion_model_integration.md#magi-2-preview-on-ascend-with-mindie-sd)
 also describes the proposed MX extension. The test stand-in is opt-in
 and excluded from production. MindIE-SD 3.3.4 lacks both interfaces.

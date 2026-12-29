@@ -312,15 +312,15 @@ No production module imports the stand-in.
 
 ```bash
 pytest -q tests/diffusion/models/magi2/test_sd_quant_config.py
-pytest -q tests/diffusion/models/magi2/{test_npu_moe,test_sd_mx_npu}.py
+pytest -q tests/diffusion/models/magi2/{test_sd_local_moe_npu,test_sd_mx_npu}.py
 ```
 
 ## MAGI-2 TurboVAE on Ascend
 
 Acceleration requires a MindIE-SD build that includes
 [MindIE-SD !1174](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1174).
-The pinned `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
-`channel_rms_norm_act`, so a standard installation uses PyTorch.
+The older `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
+`channel_rms_norm_act`. Installations without this operator use PyTorch.
 
 With a compatible build, eager NPU inference calls
 `channel_rms_norm_act(..., fused=None)` automatically. MindIE-SD selects
