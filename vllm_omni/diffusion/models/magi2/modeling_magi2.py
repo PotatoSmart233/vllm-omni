@@ -324,13 +324,16 @@ class Magi2MultiHeadMoELayer(nn.Module):
             prefix=f"{prefix}.merge_linear",
         )
         self.fuse_shared = self.moe_mlp.fuses_shared_experts
+        from vllm_omni.quantization.component_config import resolve_component_quant_config
+
+        shared_config = resolve_component_quant_config(quant_config, "transformer.shared_experts")
         self.shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
             2 * moe.shared_expert_intermediate_size,
             bias=False,
             dtype=config.params_dtype,
             parallel_mode=None if self.fuse_shared else "column",
-            quant_config=quant_config,
+            quant_config=shared_config,
             prefix=f"{prefix}.shared_expert_fc1",
         )
         self.shared_expert_fc2 = make_grouped_linear(
@@ -339,7 +342,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode=None if self.fuse_shared else "row",
-            quant_config=quant_config,
+            quant_config=shared_config,
             prefix=f"{prefix}.shared_expert_fc2",
         )
         self.modality_specific_shared_expert_fc1 = make_grouped_linear(
@@ -349,7 +352,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode=None if self.fuse_shared else "column",
-            quant_config=quant_config,
+            quant_config=shared_config,
             prefix=f"{prefix}.modality_specific_shared_expert_fc1",
         )
         self.modality_specific_shared_expert_fc2 = make_grouped_linear(
@@ -359,7 +362,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode=None if self.fuse_shared else "row",
-            quant_config=quant_config,
+            quant_config=shared_config,
             prefix=f"{prefix}.modality_specific_shared_expert_fc2",
         )
 
@@ -373,8 +376,18 @@ class Magi2MultiHeadMoELayer(nn.Module):
                 self.modality_specific_shared_expert_fc1.mx_method,
                 self.modality_specific_shared_expert_fc2.mx_method,
             )
-            if len({method.spec if method else None for method in methods}) != 1:
-                raise ValueError(f"{prefix}: local_moe_ffn requires one precision for routed and all shared experts")
+            routed, *shared = [method.spec if method else None for method in methods]
+            if len(set(shared)) != 1 or (routed is None) != (shared[0] is None):
+                raise ValueError(
+                    f"{prefix}: local_moe_ffn requires one precision for all shared experts and consistent skips"
+                )
+            if routed is not None and routed != shared[0]:
+                if (routed.method, routed.scale_alg, shared[0].method) != (
+                    "mxfp4",
+                    2,
+                    "mxfp8",
+                ) or routed.offline != shared[0].offline:
+                    raise ValueError(f"{prefix}: invalid Preview mixed expert policy")
 
     def run_experts(
         self, normalized: torch.Tensor, routed: torch.Tensor, dispatcher: ModalityDispatcher
@@ -845,7 +858,14 @@ class Magi2PreviewTransformer(nn.Module):
 
     def _validate_quant_layers(self, quant_config: object | None) -> None:
         """Reject unknown ignored_layers paths before any weights load."""
-        ignored = list(getattr(quant_config, "ignored_layers", []) or [])
+        from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+        configs = (
+            quant_config.component_configs.values()
+            if isinstance(quant_config, ComponentQuantizationConfig)
+            else [quant_config]
+        )
+        ignored = [name for config in configs for name in (getattr(config, "ignored_layers", None) or [])]
         if not ignored:
             return
         modules = {f"{_QUANT_PREFIX_BASE}.{name}": module for name, module in self.named_modules()}
@@ -1027,7 +1047,10 @@ class Magi2PreviewTransformer(nn.Module):
                 if method.spec.offline:
                     for part in method.shapes:
                         method.spec.prepare(getattr(module, part), getattr(module, part + "_scale"))
-            logger.info("MAGI-2 loaded %d grouped linear / MH-MoE modules with %s", len(mx_modules), method.spec)
+            from collections import Counter
+
+            counts = Counter(module.mx_method.spec for module in mx_modules.values())
+            logger.info("MAGI-2 loaded %d grouped linear / MH-MoE modules with %s", len(mx_modules), dict(counts))
         return loaded
 
 

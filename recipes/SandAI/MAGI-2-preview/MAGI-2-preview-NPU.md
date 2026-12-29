@@ -35,44 +35,48 @@ below. It does not expand the qualification scope of the separate
 
 ## Checkpoint and setup
 
-### Ascend 950 BF16 operator prerequisite for this branch
+### Ascend 950 Preview expert operators
 
-This branch requires the fused MindIE-SD `local_moe_ffn` implementation for
-BF16 experts. The original environment in the table below uses an older
-MindIE-SD build. Check the operator in your installed wheel before serving.
-Use an isolated image with a
-matching Ascend 950 toolkit, PyTorch and torch_npu. The operator smoke used
-CANN 9.3.0.P253, PyTorch 2.13.0+cpu and torch_npu 2.13.0.post1.
-The original four-device serving results below predate this dependency.
-Quantized experts require the separate MindIE-SD MX interface described in
-[the Preview quantization guide](../../../docs/user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950).
+The original four-device results below predate this dependency. Use a
+MindIE-SD build with the public d256 operators for Preview. The tested
+[SD snapshot](https://gitcode.com/Ascend/MindIE-SD/tree/d82eda8123b861ea3e43b3848aa5672799d05830)
+used CANN 9.3.0.P253, PyTorch 2.13.0+cpu and torch_npu 2.13.0.post1.
+The 3.3.4 wheel alone lacks the required kernels.
 
-After installing the common dependencies, use a MindIE-SD build from
-[`89a82851`](https://github.com/Ascend/MindIE-SD/tree/89a82851b38083218c8f8e2f9347e84822f3af79)
-with the Ascend 950 kernel, ACLNN library and PyTorch registration.
-Follow the [source build instructions](https://github.com/Ascend/MindIE-SD/blob/89a82851b38083218c8f8e2f9347e84822f3af79/docs/zh/installation.md)
-for the build dependencies in the isolated environment. Keep the CANN
-environment and custom operator paths active for all workers.
+In an isolated matching development image with the Ascend toolkit
+environment loaded, build the two kernels and their PyTorch plugin.
+The commands below use the source checkout as the Python package.
 
 ```bash
-git clone https://github.com/Ascend/MindIE-SD.git
+git clone https://gitcode.com/Ascend/MindIE-SD.git
+export SD_ROOT="$PWD/MindIE-SD"
+git -C "$SD_ROOT" checkout --detach d82eda8123b861ea3e43b3848aa5672799d05830
 (
-  cd MindIE-SD
-  git checkout --detach 89a82851b38083218c8f8e2f9347e84822f3af79
-  python setup.py bdist_wheel
-  python -m pip install --no-deps --force-reinstall dist/mindiesd-*.whl
+  cd "$SD_ROOT/build"
+  export ASCEND_COMPUTE_UNIT=ascend950
+  export ASCEND_OP_NAME='local_moe_ffn_mixed_w4a4_w8a8;local_moe_ffn_bf16'
+  bash build_ascendc_ops.sh -n "$ASCEND_OP_NAME" -c ascend950
+  bash build_plugin.sh
 )
+export PYTHONPATH="$SD_ROOT:${PYTHONPATH:-}"
+export SD_OPS="$SD_ROOT/mindiesd/ops/vendors/aie_ascendc"
+export ASCEND_CUSTOM_OPP_PATH="$SD_OPS:${ASCEND_CUSTOM_OPP_PATH:-}"
+export LD_LIBRARY_PATH="$SD_OPS/op_api/lib:${LD_LIBRARY_PATH:-}"
 ```
 
-From the vLLM-Omni checkout, verify operator registration and run both
-router bias cases on an allocated device before serving. Verify two passes.
-The startup check rejects a missing plugin or ACLNN implementation.
-The quantized test backend cannot satisfy this BF16 requirement.
+Set the operator paths before starting Python on every worker. From
+the vLLM-Omni checkout, check registration and run the numerical tests
+on an allocated Ascend 950 device.
 
 ```bash
-python -c 'from vllm_omni.diffusion.models.magi2.sd import check_bf16_local_moe_ffn as check; check()'
-python -m pytest -q --run-level=core_model tests/diffusion/models/magi2/test_sd_local_moe_npu.py
+python -c 'from vllm_omni.diffusion.models.magi2.sd import check_local_moe_backend as check; check(False); check(True)'
+python -m pytest -q --run-level=core_model tests/diffusion/models/magi2/{test_sd_local_moe_npu,test_sd_mx_npu}.py
 ```
+
+See the [Preview quantization guide](../../../docs/user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950)
+for the mixed policy and serialized weight layout. For an experimental
+two-rank BF16 run with limited memory, use SP=2 and distributed layerwise
+offload without AllGather. The four-device profile below stays unchanged.
 
 ### Preview assets
 

@@ -29,10 +29,10 @@ def _shared_reference(x, fc1, fc2):
 @pytest.mark.parametrize("bias_source", ["main", "ema"])
 @torch.no_grad()
 def test_bf16_local_moe_ffn_fused(mocker, monkeypatch, bias_source):
-    """Exercise !1147 with unequal routed/shared token counts and an empty modality."""
-    from mindiesd.layers import _local_moe_ffn as sd
+    """Exercise the public d256 operator with unequal routed/shared token counts and an empty modality."""
+    from mindiesd.layers import mhmoe as sd
 
-    spy = mocker.spy(sd, "local_moe_ffn")
+    spy = mocker.spy(sd, "local_moe_ffn_bf16")
     monkeypatch.setenv("MAGI2_ROUTER_BIAS_SOURCE", bias_source)
     torch.manual_seed(430)
     config = Magi2MultiHeadMoEConfig(512, 2, 8, 6, 1280, torch.bfloat16, route_scale=4.9)
@@ -63,7 +63,7 @@ def test_bf16_local_moe_ffn_fused(mocker, monkeypatch, bias_source):
         bank.to("npu")
     routed, actual_shared = layer(x.npu(), x_shared=shared.npu(), shared_group_sizes=[7, 0, 10], fc1=fc1, fc2=fc2)
     spy.assert_called_once()
-    assert spy.call_args.kwargs["fused"] is True
+    assert "fused" not in spy.call_args.kwargs
     assert routed.dtype == actual_shared.dtype == torch.bfloat16
     torch.testing.assert_close(routed.cpu(), reference(x), rtol=0.03, atol=0.03)
     torch.testing.assert_close(actual_shared.cpu(), ref_shared.bfloat16(), rtol=0.03, atol=0.03)

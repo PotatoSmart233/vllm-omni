@@ -129,19 +129,11 @@ def packed_attention_with_sink(
 
     bounds_q, bounds_k, max_q, max_k = varlen.resolved(q.shape[0], k.shape[0])
     if mxfp8:
-        from .sd import sd_op
+        from .layers.npu.attention_ops import mxfp8_attention_with_sink
 
-        return sd_op("packed_attention")(
-            q,
-            k,
-            v,
-            cu_seqlens_q=bounds_q,
-            cu_seqlens_k=bounds_k,
-            sink=sink,
-            softmax_scale=q.shape[-1] ** -0.5,
-            softcap=softcap,
-            act_dtype="fp8",
-        )
+        if softcap > 0 or not torch.equal(bounds_q, bounds_k):
+            raise NotImplementedError("Preview MXFP8 requires packed self-attention without softcap")
+        return mxfp8_attention_with_sink(q, k, v, bounds_q, sink)
     return varlen_attention_with_sink(
         q,
         k,

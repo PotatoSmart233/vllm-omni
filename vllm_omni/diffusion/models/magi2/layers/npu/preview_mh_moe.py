@@ -9,9 +9,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import init_logger
 
 from ...common_layers import Magi2GroupedLinear
-from ...sd import Magi2MXMethod, bf16_local_moe_ffn
+from ...sd import Magi2MXMethod, local_moe_op
 from ..native.mh_moe import Magi2MultiHeadMoEBase, Magi2MultiHeadMoEConfig
 
 if TYPE_CHECKING:
@@ -21,14 +22,22 @@ if TYPE_CHECKING:
 
     from ...parallel import Magi2ParallelGroup
 
+logger = init_logger(__name__)
+
 SharedPair = tuple[Magi2GroupedLinear, Magi2GroupedLinear]
 
 
-def _stack(pair: SharedPair, name: str) -> torch.Tensor:
+def _stack(pair: SharedPair, name: str, *, stacked_fc1: bool = False) -> torch.Tensor:
     first, modalities = pair
-    return torch.cat((getattr(first, name), getattr(modalities, name))).view(
-        1 + modalities.num_experts, first.out_features, -1
-    )
+    banks = [getattr(layer, name) for layer in pair]
+    if first.mx_method is not None:
+        if first.mx_method.spec.method != "mxfp8":
+            raise ValueError("Preview d256 quantized MH-MoE requires MXFP8 shared experts")
+        banks = [bank.view(torch.uint8) for bank in banks]
+    data = torch.cat(banks).view(1 + modalities.num_experts, first.out_features, -1)
+    if stacked_fc1:
+        data = data.unflatten(1, (-1, 2)).transpose(1, 2).flatten(1, 2)
+    return data
 
 
 class Magi2MultiHeadMoE(Magi2MultiHeadMoEBase):
@@ -79,24 +88,27 @@ class Magi2MultiHeadMoE(Magi2MultiHeadMoEBase):
             w_up=self.W_up,
             w_down=self.W_down,
             x_shared=x_shared,
-            w_shared_fc1=_stack(fc1, "weight"),
+            w_shared_fc1=_stack(fc1, "weight", stacked_fc1=self.mx_method is not None),
             w_shared_fc2=_stack(fc2, "weight"),
             shared_group_sizes=shared_group_sizes,
-            fused=True,
         )
         if self.mx_method is None:
-            routed, shared = bf16_local_moe_ffn()(x_heads, **args)
+            routed, shared = local_moe_op(False)(x_heads, **args)
         else:
             routed, shared = self.mx_method.apply(
                 self,
                 x_heads,
                 **args,
-                gate_scale=self.W_gate_scale,
-                up_scale=self.W_up_scale,
-                down_scale=self.W_down_scale,
-                shared_fc1_scale=_stack(fc1, "weight_scale"),
-                shared_fc2_scale=_stack(fc2, "weight_scale"),
+                w_gate_scale=self.W_gate_scale,
+                w_up_scale=self.W_up_scale,
+                w_down_scale=self.W_down_scale,
+                w_shared_fc1_scale=_stack(fc1, "weight_scale", stacked_fc1=True),
+                w_shared_fc2_scale=_stack(fc2, "weight_scale"),
             )
         if shared is None or shared.shape != x_shared.shape or routed.shape != x_heads.shape:
             raise RuntimeError("Invalid local_moe_ffn routed or shared output shape")
+        if self.mx_method is None:
+            logger.info_once("MAGI-2 executed MindIE-SD local_moe_ffn_bf16")
+        else:
+            logger.info_once("MAGI-2 executed MindIE-SD local_moe_ffn_mixed_w4a4_w8a8")
         return self._restore_heads(routed, sizes), shared

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""MAGI-2's MindIE-SD boundary. Only local weight storage belongs to Omni."""
+"""MAGI-2 grouped MX weight loading and MindIE-SD expert dispatch."""
 
 from __future__ import annotations
 
@@ -18,35 +18,29 @@ if TYPE_CHECKING:
     from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
 
 
-def sd_op(name: str, *, module: str = "mindiesd.magi2"):
-    """Resolve lazily so other platforms and checkpoint tooling need no MindIE-SD."""
+def local_moe_op(mixed: bool):
+    """Resolve the public Preview kernel lazily for CPU checkpoint tools."""
+    name = "local_moe_ffn_mixed_w4a4_w8a8" if mixed else "local_moe_ffn_bf16"
     try:
-        op = getattr(import_module(module), name)
+        op = getattr(import_module("mindiesd.layers.mhmoe"), name)
     except (ImportError, AttributeError) as exc:
-        raise RuntimeError(f"MAGI-2 Preview on Ascend requires MindIE-SD with {module}.{name}") from exc
+        raise RuntimeError(f"MAGI-2 Preview requires MindIE-SD with mindiesd.layers.mhmoe.{name}") from exc
     if not callable(op):
-        raise RuntimeError(f"Expected a callable {module}.{name}")
+        raise RuntimeError(f"Expected a callable mindiesd.layers.mhmoe.{name}")
     return op
 
 
-def bf16_local_moe_ffn():
-    """MindIE-SD !1147 exposes the forced-fusion API only in this internal module."""
-    return sd_op("local_moe_ffn", module="mindiesd.layers._local_moe_ffn")
+def check_local_moe_backend(mixed: bool) -> None:
+    """Check the d256 implementation before allocating the Preview transformer."""
+    local_moe_op(mixed)
+    from mindiesd.layers.mhmoe.mhmoe_common import is_op_backend_available
 
-
-def check_bf16_local_moe_ffn() -> None:
-    """Verify the Ascend 950 operator before allocating the Preview transformer."""
-    try:
-        bf16_local_moe_ffn()
-        check = sd_op("_check_kernel_availability", module="mindiesd.layers._local_moe_ffn")
-    except RuntimeError as exc:
-        raise RuntimeError(
-            "MAGI-2 Preview BF16 requires the MindIE-SD !1147 build with local_moe_ffn. "
-            "See recipes/SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md for the Ascend 950 setup."
-        ) from exc
-    error = check()
-    if error is not None:
-        raise RuntimeError(f"MAGI-2 Preview BF16 local_moe_ffn is unavailable: {error}")
+    if mixed:
+        name, symbol = "local_moe_ffn_mixed_w4a4_w8a8", "aclnnLocalMoeFfnMixedW4a4W8a8"
+    else:
+        name, symbol = "local_moe_ffn_bf16", "aclnnLocalMoeFfnBf16"
+    if not is_op_backend_available(name, symbol):
+        raise RuntimeError(f"MAGI-2 Preview requires the Ascend 950 MindIE-SD operator {name} ({symbol})")
 
 
 class Magi2MXMethod(QuantizeMethodBase):
@@ -82,10 +76,11 @@ class Magi2MXMethod(QuantizeMethodBase):
         getattr(layer, name + "_scale").copy_(scale)
 
     def apply(self, layer: nn.Module, x: torch.Tensor, **kwargs) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return sd_op(self.op)(
-            x,
-            weight_dtype=self.spec.method,
-            act_dtype=self.spec.act_quant,
-            scale_alg=self.spec.scale_alg,
-            **kwargs,
-        )
+        if self.op == "local_moe_ffn":
+            if self.spec.method != "mxfp4" or self.spec.scale_alg != 2:
+                raise ValueError("Preview d256 quantized MH-MoE requires routed MXFP4 with mxfp4_scale_alg=2")
+            return local_moe_op(True)(x, **kwargs)
+
+        from .layers.npu.mx_linear import grouped_linear
+
+        return grouped_linear(x, spec=self.spec, **kwargs)

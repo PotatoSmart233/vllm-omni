@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Exercise the proposed SD contract with real MX operands on an Ascend 950."""
-
-import sys
-from importlib.util import find_spec
+"""Exercise the public SD contract with real MX operands on an Ascend 950."""
 
 import pytest
 import torch
 
 pytest.importorskip("torch_npu")
 
-from tests.diffusion.models.magi2 import mock_mindiesd
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.magi2.attention import VarlenHandler, packed_attention_with_sink
 from vllm_omni.diffusion.models.magi2.common_layers import Magi2GroupedLinear, ModalityDispatcher
@@ -25,14 +21,9 @@ from vllm_omni.quantization.factory import build_quant_config
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model, *hardware_marks(res={"npu": "A5"}, num_cards=1)]
 
 
-@pytest.fixture
-def linear_attention_backend(monkeypatch):
-    monkeypatch.setitem(sys.modules, "mindiesd.magi2", mock_mindiesd)
-
-
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
 @torch.no_grad()
-def test_mx_forward(method, linear_attention_backend):
+def test_mx_forward(method):
     config = build_quant_config(method)
     group = Magi2ParallelGroup(None, 1, 0)
     linear = Magi2GroupedLinear(
@@ -53,15 +44,27 @@ def test_mx_forward(method, linear_attention_backend):
 
 
 @torch.no_grad()
-def test_packed_mxfp8_sink(linear_attention_backend):
+@pytest.mark.parametrize("lengths", [(66, 79), (64, 0, 64), (1, 31, 64)])
+def test_packed_mxfp8_sink(lengths):
     torch.manual_seed(42)
-    q, k, v = torch.randn(3, 145, 4, 128, dtype=torch.bfloat16).unbind()
+    q, k, v = torch.randn(3, sum(lengths), 4, 128, dtype=torch.bfloat16).unbind()
     sink = torch.randn(1, 4)
-    cu = torch.tensor([0, 66, 145], dtype=torch.int32)
+    cu = torch.tensor((0, *lengths)).cumsum(0, dtype=torch.int32)
     ref = torch_varlen_attention_with_sink(q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, sink=sink)
     out = packed_attention_with_sink(q.npu(), k.npu(), v.npu(), VarlenHandler(cu, cu), sink=sink.npu(), mxfp8=True)
     assert out.shape == q.shape and out.dtype == q.dtype
     assert (out.cpu().float() - ref.float()).norm() / ref.float().norm() < 0.1
+
+
+def _config(method, serialized):
+    if method == "mixed":
+        return build_quant_config(
+            {
+                "transformer": {"method": "mxfp4", "mxfp4_scale_alg": 2, "is_checkpoint_mxfp4_serialized": serialized},
+                "transformer.shared_experts": {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": serialized},
+            }
+        )
+    return build_quant_config(method, **{f"is_checkpoint_{method}_serialized": serialized})
 
 
 def _moe_layers(method, config):
@@ -69,18 +72,16 @@ def _moe_layers(method, config):
     ref = Magi2PreviewTransformer(config)
     for param in ref.parameters():
         param.normal_(std=0.02)
-    online = Magi2PreviewTransformer(config, quant_config=build_quant_config(method)).to("npu")
+    online = Magi2PreviewTransformer(config, quant_config=_config(method, False)).to("npu")
     loaded = online.load_weights(ref.state_dict().items())
     assert loaded == set(online.state_dict())
-    offline = Magi2PreviewTransformer(
-        config, quant_config=build_quant_config(method, **{f"is_checkpoint_{method}_serialized": True})
-    ).to("npu")
+    offline = Magi2PreviewTransformer(config, quant_config=_config(method, True)).to("npu")
     saved = online.state_dict()
     assert offline.load_weights(reversed(saved.items())) == set(saved)
     return ref.layers[0].mlp, online.layers[0].mlp, offline.layers[0].mlp
 
 
-@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp8", "mixed"])
 @torch.no_grad()
 def test_mx_expert_weights_roundtrip(method):
     config = Magi2PreviewConfig(
@@ -114,18 +115,19 @@ def test_mx_expert_weights_roundtrip(method):
         assert torch.equal(restored[name].contiguous().view(torch.uint8), tensor.contiguous().view(torch.uint8)), name
 
 
-@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
 @torch.no_grad()
-def test_sd_mx_local_moe_ffn(method):
-    if find_spec("mindiesd") is None or find_spec("mindiesd.magi2") is None:
-        pytest.skip("requires the MindIE-SD MAGI-2 MX extension")
+def test_sd_mx_local_moe_ffn(mocker):
+    from mindiesd.layers import mhmoe
+
+    spy = mocker.spy(mhmoe, "local_moe_ffn_mixed_w4a4_w8a8")
     config = Magi2PreviewConfig(num_layers=1, multimodal_layers=(0,), moe=Magi2MoEConfig(layers=(0,)))
-    ref_layer, online, offline = _moe_layers(method, config)
+    ref_layer, online, offline = _moe_layers("mixed", config)
     x = torch.randn(32, config.hidden_size, dtype=torch.bfloat16, device="npu")
     shared_x = torch.randn_like(x)
     dispatcher = ModalityDispatcher(torch.tensor([0] * 13 + [2] * 19, device="npu"), 3)
     output, shared = online.run_experts(shared_x, x, dispatcher)
     actual = offline.run_experts(shared_x, x, dispatcher)
+    assert spy.call_count == 2
     torch.testing.assert_close(actual, (output, shared), atol=0, rtol=0)
 
     native = NativeMoE(online.moe_mlp.config)

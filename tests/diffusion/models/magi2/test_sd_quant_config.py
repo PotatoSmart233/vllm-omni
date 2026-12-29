@@ -20,7 +20,7 @@ from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2MoEConfig,
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHeadMoEConfig
 from vllm_omni.diffusion.models.magi2.layers.npu.preview_mh_moe import Magi2MultiHeadMoE
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
-from vllm_omni.diffusion.models.magi2.sd import check_bf16_local_moe_ffn
+from vllm_omni.diffusion.models.magi2.sd import check_local_moe_backend
 from vllm_omni.platforms.npu.quant import mx_weight
 from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
 from vllm_omni.quantization import mxfp4_config, mxfp8_config
@@ -42,6 +42,15 @@ def platform(monkeypatch):
 
 def _offline(method="mxfp4", **kwargs):
     return build_quant_config(method, **{f"is_checkpoint_{method}_serialized": True}, **kwargs)
+
+
+def _mixed(offline=False):
+    return build_quant_config(
+        {
+            "transformer": {"method": "mxfp4", "mxfp4_scale_alg": 2, "is_checkpoint_mxfp4_serialized": offline},
+            "transformer.shared_experts": {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": offline},
+        }
+    )
 
 
 def _tiny(quant):
@@ -270,70 +279,83 @@ def _inputs():
     return x, ModalityDispatcher(torch.tensor([0, 0, 2, 2, 2]), 3)
 
 
-@pytest.mark.parametrize("precision", ["mxfp4", "mxfp8"])
-def test_sd_mx_moe_contract(monkeypatch, precision):
-    layer = _tiny(build_quant_config(precision)).layers[1].mlp
+def test_sd_mx_moe_contract(monkeypatch):
+    layer = _tiny(_mixed()).layers[1].mlp
+    for mod in (layer.shared_expert_fc1, layer.modality_specific_shared_expert_fc1):
+        for param in (mod.weight, mod.weight_scale):
+            param.view(torch.uint8).copy_(torch.arange(param.shape[0], dtype=torch.uint8)[:, None])
     moe = layer.moe_mlp
     moe.gate.detach().zero_()
     moe.router.expert_bias_ema.view(2, 4)[:, 1::2] = 10
-    backend = Mock(spec_set=["local_moe_ffn"])
-    monkeypatch.setitem(sys.modules, "mindiesd.magi2", backend)
+    backend = Mock(spec_set=["local_moe_ffn_mixed_w4a4_w8a8"])
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", backend)
     x, dispatcher = _inputs()
     routed = torch.randn_like(x)
-    backend.local_moe_ffn.return_value = (routed.view(5, 2, 64), x)
+    op = backend.local_moe_ffn_mixed_w4a4_w8a8
+    op.return_value = (routed.view(5, 2, 64), x)
     actual, shared = layer.run_experts(x, routed, dispatcher)
     torch.testing.assert_close(actual, routed)
     assert shared is x
-    backend.local_moe_ffn.assert_called_once()
-    args, kw = backend.local_moe_ffn.call_args
+    op.assert_called_once()
+    args, kw = op.call_args
     assert args[0].shape == (5, 2, 64)
-    assert kw["act_dtype"] == ("fp4" if precision == "mxfp4" else "fp8")
-    assert kw["weight_dtype"] == precision
-    assert kw["fused"] is True and "router_weight" not in kw
+    assert not {"fused", "weight_dtype", "act_dtype", "scale_alg", "router_weight"}.intersection(kw)
     assert kw["num_experts"] == 4 and kw["topk_indices"].dtype == torch.int32
     assert (kw["topk_indices"].sort().values == torch.tensor([1, 3])).all()
     torch.testing.assert_close(kw["topk_probs"], torch.full((2, 5, 2), 4.9 / 2))
-    assert kw["scale_alg"] == moe.mx_method.spec.scale_alg
+    assert moe.mx_method.spec == GroupedMXWeightSpec("mxfp4", scale_alg=2)
     for name in ("gate", "up", "down"):
         assert kw[f"w_{name}"] is getattr(moe, f"W_{name}")
-        assert kw[f"{name}_scale"] is getattr(moe, f"W_{name}_scale")
+        assert kw[f"w_{name}_scale"] is getattr(moe, f"W_{name}_scale")
     assert kw["x_shared"] is x and kw["shared_group_sizes"] == [2, 0, 3]
     for idx in (1, 2):
-        for suffix, arg in (("weight", f"w_shared_fc{idx}"), ("weight_scale", f"shared_fc{idx}_scale")):
+        for suffix, arg in (("weight", f"w_shared_fc{idx}"), ("weight_scale", f"w_shared_fc{idx}_scale")):
             first = getattr(getattr(layer, f"shared_expert_fc{idx}"), suffix)
             other = getattr(getattr(layer, f"modality_specific_shared_expert_fc{idx}"), suffix)
             assert kw[arg].shape[0] == 4 and kw[arg].is_contiguous()
-            assert torch.equal(kw[arg][0].view(torch.uint8), first.view(torch.uint8))
-            assert torch.equal(kw[arg][1:].flatten(0, 1).view(torch.uint8), other.view(torch.uint8))
+            assert kw[arg].dtype == torch.uint8
+            expected = torch.cat([first.view(torch.uint8), other.view(torch.uint8)]).view_as(kw[arg])
+            if idx == 1:
+                expected = torch.cat((expected[:, ::2], expected[:, 1::2]), dim=1)
+            assert torch.equal(kw[arg], expected)
+
+
+def test_mx_moe_requires_sd_operator(monkeypatch):
+    layer = _tiny(_mixed()).layers[1].mlp
+    x, dispatcher = _inputs()
+    partial = Mock(spec_set=["local_moe_ffn_bf16"])
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", partial)
+    with pytest.raises(RuntimeError, match="mhmoe.local_moe_ffn_mixed_w4a4_w8a8"):
+        layer.run_experts(x, x, dispatcher)
+    partial.local_moe_ffn_bf16.assert_not_called()
 
 
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
-def test_mx_moe_requires_sd_operator(monkeypatch, method):
-    layer = _tiny(build_quant_config(method)).layers[1].mlp
-    x, dispatcher = _inputs()
-    partial = Mock(spec_set=["grouped_linear", "packed_attention"])
-    bf16 = Mock(spec_set=["local_moe_ffn"])
-    monkeypatch.setitem(sys.modules, "mindiesd.magi2", partial)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers._local_moe_ffn", bf16)
-    with pytest.raises(RuntimeError, match=r"mindiesd\.magi2\.local_moe_ffn"):
-        layer.run_experts(x, x, dispatcher)
-    bf16.local_moe_ffn.assert_not_called()
-    partial.grouped_linear.assert_not_called()
+def test_uniform_expert_preflight_rejects_d512(method):
+    with pytest.raises(ValueError, match="no uniform MX"):
+        pipeline._check_preview_moe_backend(build_quant_config(method))
 
 
-def test_bf16_backend_preflight(monkeypatch):
-    path = "mindiesd.layers._local_moe_ffn"
+@pytest.mark.parametrize("mixed", [True, False])
+def test_backend_preflight(monkeypatch, mixed):
+    path = "mindiesd.layers.mhmoe"
     monkeypatch.setitem(sys.modules, path, None)
-    with pytest.raises(RuntimeError, match="MindIE-SD !1147"):
-        check_bf16_local_moe_ffn()
-    sd = Mock(spec=["local_moe_ffn", "_check_kernel_availability"])
-    monkeypatch.setitem(sys.modules, path, sd)
-    sd._check_kernel_availability.return_value = "missing ACLNN operator"
-    with pytest.raises(RuntimeError, match="missing ACLNN operator"):
-        check_bf16_local_moe_ffn()
-    sd._check_kernel_availability.return_value = None
-    check_bf16_local_moe_ffn()
-    sd.local_moe_ffn.assert_not_called()
+    with pytest.raises(RuntimeError, match="MindIE-SD"):
+        check_local_moe_backend(mixed)
+    backend = Mock()
+    common = Mock()
+    monkeypatch.setitem(sys.modules, path, backend)
+    monkeypatch.setitem(sys.modules, path + ".mhmoe_common", common)
+    check = common.is_op_backend_available
+    check.return_value = False
+    with pytest.raises(RuntimeError, match="Ascend 950"):
+        check_local_moe_backend(mixed)
+    check.return_value = True
+    pipeline._check_preview_moe_backend(_mixed() if mixed else None)
+    if mixed:
+        check.assert_called_with("local_moe_ffn_mixed_w4a4_w8a8", "aclnnLocalMoeFfnMixedW4a4W8a8")
+    else:
+        check.assert_called_with("local_moe_ffn_bf16", "aclnnLocalMoeFfnBf16")
 
 
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
@@ -367,18 +389,17 @@ def test_bf16_fused_only(monkeypatch, skip):
     cfg = _offline(ignored_layers=["transformer.block.layers.1.mlp." + name for name in names]) if skip else None
     layer = _tiny(cfg).layers[1].mlp
     x, dispatcher = _inputs()
-    path = "mindiesd.layers._local_moe_ffn"
+    path = "mindiesd.layers.mhmoe"
     monkeypatch.setitem(sys.modules, path, None)
-    with pytest.raises(RuntimeError, match="_local_moe_ffn.local_moe_ffn"):
+    with pytest.raises(RuntimeError, match="mhmoe.local_moe_ffn_bf16"):
         layer.run_experts(x, x, dispatcher)
     backend = Mock()
     monkeypatch.setitem(sys.modules, path, backend)
-    monkeypatch.setitem(sys.modules, "mindiesd.magi2", None)
     output = torch.randn_like(x)
-    backend.local_moe_ffn.return_value = (x.view(5, 2, 64), output)
+    backend.local_moe_ffn_bf16.return_value = (x.view(5, 2, 64), output)
     routed, shared = layer.run_experts(x, x, dispatcher)
-    kw = backend.local_moe_ffn.call_args.kwargs
-    assert kw["fused"] is True and kw["x_shared"] is x and kw["shared_group_sizes"] == [2, 0, 3]
+    kw = backend.local_moe_ffn_bf16.call_args.kwargs
+    assert "fused" not in kw and kw["x_shared"] is x and kw["shared_group_sizes"] == [2, 0, 3]
     assert kw["w_gate"].shape == (8, 64, 256) and kw["w_gate"].dtype == torch.bfloat16
     assert kw["w_shared_fc1"].shape == (4, 256, 128)
     assert kw["w_shared_fc2"].shape == (4, 128, 128)
@@ -387,7 +408,7 @@ def test_bf16_fused_only(monkeypatch, skip):
     monkeypatch.setattr(layer, "merge_linear", torch.nn.Identity())
     monkeypatch.setattr(layer, "_shared_experts", Mock(side_effect=AssertionError))
     torch.testing.assert_close(layer.combine(shared, routed, dispatcher), x + output)
-    backend.local_moe_ffn.return_value = (x.view(5, 2, 64), None)
+    backend.local_moe_ffn_bf16.return_value = (x.view(5, 2, 64), None)
     with pytest.raises(RuntimeError, match="shared output"):
         layer.run_experts(x, x, dispatcher)
 
@@ -402,10 +423,10 @@ def test_sp_keeps_shared_tokens_local(monkeypatch):
     monkeypatch.setattr(moe, "_dispatch_heads", dispatch)
     monkeypatch.setattr(moe, "_restore_heads", restore)
     backend = Mock()
-    monkeypatch.setitem(sys.modules, "mindiesd.layers._local_moe_ffn", backend)
-    backend.local_moe_ffn.return_value = (remote, x)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", backend)
+    backend.local_moe_ffn_bf16.return_value = (remote, x)
     _, shared = layer.run_experts(x, x, dispatcher)
-    args, kw = backend.local_moe_ffn.call_args
+    args, kw = backend.local_moe_ffn_bf16.call_args
     assert args[0] is remote and kw["topk_probs"].shape == (2, 9, 2)
     assert shared is x and kw["x_shared"] is x and kw["shared_group_sizes"] == [2, 0, 3]
     restore.assert_called_once_with(remote, [5, 4])
@@ -439,17 +460,19 @@ def test_ulysses_preserves_mxfp8_policy(monkeypatch, overlap):
         chunked.assert_not_called()
 
 
-def test_mxfp8_sd_boundary(monkeypatch):
+def test_mxfp8_npu_boundary(monkeypatch):
+    from vllm_omni.diffusion.models.magi2.layers.npu import attention_ops
+
     backend = Mock()
-    monkeypatch.setitem(sys.modules, "mindiesd.magi2", backend)
+    monkeypatch.setattr(attention_ops, "mxfp8_attention_with_sink", backend)
     q, k, v = torch.randn(3, 8, 2, 64, dtype=torch.bfloat16).unbind()
     cu = torch.tensor([0, 3, 8], dtype=torch.int32)
     sink = torch.randn(1, 2)
     out = packed_attention_with_sink(q, k, v, VarlenHandler(cu, cu), sink=sink, mxfp8=True)
-    assert out is backend.packed_attention.return_value
-    args, kw = backend.packed_attention.call_args
-    assert args[0] is q and args[1] is k and args[2] is v
-    assert kw["cu_seqlens_q"] is cu and kw["sink"] is sink and kw["act_dtype"] == "fp8"
+    assert out is backend.return_value
+    backend.assert_called_once_with(q, k, v, cu, sink)
+    with pytest.raises(NotImplementedError, match="softcap"):
+        packed_attention_with_sink(q, k, v, VarlenHandler(cu, cu), softcap=1.0, mxfp8=True)
 
 
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
@@ -487,17 +510,17 @@ def test_offline_ep_weight_and_scale_must_use_same_rows(monkeypatch, method):
 
 
 @pytest.mark.parametrize("method,activation", [("mxfp4", "fp4"), ("mxfp8", "fp8")])
-def test_grouped_linear_sd_precision(monkeypatch, method, activation):
+def test_grouped_linear_mx_precision(monkeypatch, method, activation):
+    from vllm_omni.diffusion.models.magi2.layers.npu import mx_linear
+
     layer = Magi2GroupedLinear(128, 128, quant_config=build_quant_config(method), prefix="proj")
-    backend = Mock()
-    monkeypatch.setitem(sys.modules, "mindiesd.magi2", backend)
     x = torch.randn(2, 128, dtype=torch.bfloat16)
-    backend.grouped_linear.return_value = x
+    op = Mock(return_value=x)
+    monkeypatch.setattr(mx_linear, "grouped_linear", op)
     assert layer(x) is x
-    backend.grouped_linear.assert_called_once()
-    args, kwargs = backend.grouped_linear.call_args
-    assert args[0] is x
-    assert (kwargs["weight_dtype"], kwargs["act_dtype"]) == (method, activation)
+    op.assert_called_once()
+    spec = op.call_args.kwargs["spec"]
+    assert (spec.method, spec.act_quant) == (method, activation)
 
 
 @pytest.mark.parametrize("method,act", [("mxfp4", "fp8"), ("mxfp8", "fp4")])
@@ -514,10 +537,69 @@ def test_magi2_layers_reject_unsupported_precision_pair(method, act):
 @pytest.mark.parametrize("mx", [False, True])
 def test_sd_errors_propagate(monkeypatch, mx):
     backend = Mock()
-    backend.local_moe_ffn.side_effect = RuntimeError("SD kernel failed")
-    monkeypatch.setitem(sys.modules, "mindiesd.magi2" if mx else "mindiesd.layers._local_moe_ffn", backend)
-    layer = _tiny(_offline() if mx else None).layers[1].mlp
+    op = backend.local_moe_ffn_mixed_w4a4_w8a8 if mx else backend.local_moe_ffn_bf16
+    op.side_effect = RuntimeError("SD kernel failed")
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", backend)
+    layer = _tiny(_mixed(True) if mx else None).layers[1].mlp
     x, dispatcher = _inputs()
     with pytest.raises(RuntimeError, match="SD kernel failed"):
         layer.run_experts(x, x, dispatcher)
-    backend.local_moe_ffn.assert_called_once()
+    op.assert_called_once()
+
+
+@pytest.mark.parametrize("serialized", [False, True])
+def test_preview_mixed_checkpoint_policy(tmp_path, serialized):
+    path = tmp_path / "preview/config.json"
+    path.parent.mkdir()
+    if serialized:
+        disk = {
+            "quant_method": "mxfp4",
+            "is_checkpoint_mxfp4_serialized": True,
+            "mxfp4_scale_alg": 2,
+            "shared_experts": {"quant_method": "mxfp8", "is_checkpoint_mxfp8_serialized": True},
+        }
+        path.write_text(json.dumps({"quantization_config": disk}))
+    for cfg in [_mixed(), None] if serialized else [_mixed()]:
+        config = pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=cfg), tmp_path)
+        transformer = _tiny(config)
+        layer = transformer.layers[1].mlp
+        assert layer.moe_mlp.mx_method.spec == GroupedMXWeightSpec("mxfp4", serialized, 2)
+        assert layer.merge_linear.mx_method.spec == layer.moe_mlp.mx_method.spec
+        for name in (
+            "shared_expert_fc1",
+            "shared_expert_fc2",
+            "modality_specific_shared_expert_fc1",
+            "modality_specific_shared_expert_fc2",
+        ):
+            bank = getattr(layer, name)
+            assert bank.mx_method.spec == GroupedMXWeightSpec("mxfp8", serialized)
+            assert bank.weight.dtype == torch.float8_e4m3fn
+            assert bank.weight_scale.dtype == torch.uint8
+        if serialized:
+            weights = {k: torch.zeros_like(v) for k, v in transformer.state_dict().items()}
+            key = "block.layers.1.mlp.shared_expert_fc1.weight"
+            assert weights[key].shape == (256, 128)
+            assert transformer.load_weights(reversed(weights.items())) == set(weights)
+            weights[key] = weights[key].view(torch.uint8)[:, ::2]
+            with pytest.raises(ValueError, match="requires torch.float8"):
+                transformer.load_weights(weights.items())
+
+
+@pytest.mark.parametrize(
+    "scale,shared,error",
+    [
+        (0, {"method": "mxfp8"}, "scale_alg"),
+        (2, {"method": "mxfp4"}, "shared_experts"),
+        (2, {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": True}, "serialization mode"),
+        (2, None, "shared_experts"),
+    ],
+)
+def test_invalid_mixed_spec(tmp_path, scale, shared, error):
+    cfg = build_quant_config(
+        {
+            "transformer": {"method": "mxfp4", "mxfp4_scale_alg": scale},
+            "transformer.shared_experts": shared,
+        }
+    )
+    with pytest.raises(ValueError, match=error):
+        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=cfg), tmp_path)
