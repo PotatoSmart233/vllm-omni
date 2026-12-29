@@ -271,12 +271,12 @@ def _inputs():
 
 
 @pytest.mark.parametrize("precision", ["mxfp4", "mxfp8"])
-def test_sd_only_moe(monkeypatch, precision):
+def test_sd_mx_moe_contract(monkeypatch, precision):
     layer = _tiny(build_quant_config(precision)).layers[1].mlp
     moe = layer.moe_mlp
     moe.gate.detach().zero_()
     moe.router.expert_bias_ema.view(2, 4)[:, 1::2] = 10
-    backend = Mock()
+    backend = Mock(spec_set=["local_moe_ffn"])
     monkeypatch.setitem(sys.modules, "mindiesd.magi2", backend)
     x, dispatcher = _inputs()
     routed = torch.randn_like(x)
@@ -293,8 +293,10 @@ def test_sd_only_moe(monkeypatch, precision):
     assert kw["num_experts"] == 4 and kw["topk_indices"].dtype == torch.int32
     assert (kw["topk_indices"].sort().values == torch.tensor([1, 3])).all()
     torch.testing.assert_close(kw["topk_probs"], torch.full((2, 5, 2), 4.9 / 2))
-    assert kw["w_gate"] is moe.W_gate and kw["up_scale"] is moe.W_up_scale
-    assert kw["down_scale"] is moe.W_down_scale
+    assert kw["scale_alg"] == moe.mx_method.spec.scale_alg
+    for name in ("gate", "up", "down"):
+        assert kw[f"w_{name}"] is getattr(moe, f"W_{name}")
+        assert kw[f"{name}_scale"] is getattr(moe, f"W_{name}_scale")
     assert kw["x_shared"] is x and kw["shared_group_sizes"] == [2, 0, 3]
     for idx in (1, 2):
         for suffix, arg in (("weight", f"w_shared_fc{idx}"), ("weight_scale", f"shared_fc{idx}_scale")):
@@ -303,6 +305,20 @@ def test_sd_only_moe(monkeypatch, precision):
             assert kw[arg].shape[0] == 4 and kw[arg].is_contiguous()
             assert torch.equal(kw[arg][0].view(torch.uint8), first.view(torch.uint8))
             assert torch.equal(kw[arg][1:].flatten(0, 1).view(torch.uint8), other.view(torch.uint8))
+
+
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
+def test_mx_moe_requires_sd_operator(monkeypatch, method):
+    layer = _tiny(build_quant_config(method)).layers[1].mlp
+    x, dispatcher = _inputs()
+    partial = Mock(spec_set=["grouped_linear", "packed_attention"])
+    bf16 = Mock(spec_set=["local_moe_ffn"])
+    monkeypatch.setitem(sys.modules, "mindiesd.magi2", partial)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers._local_moe_ffn", bf16)
+    with pytest.raises(RuntimeError, match=r"mindiesd\.magi2\.local_moe_ffn"):
+        layer.run_experts(x, x, dispatcher)
+    bf16.local_moe_ffn.assert_not_called()
+    partial.grouped_linear.assert_not_called()
 
 
 def test_bf16_backend_preflight(monkeypatch):

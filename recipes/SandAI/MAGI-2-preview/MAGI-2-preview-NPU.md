@@ -44,8 +44,8 @@ Use an isolated image with a
 matching Ascend 950 toolkit, PyTorch and torch_npu. The operator smoke used
 CANN 9.3.0.P253, PyTorch 2.13.0+cpu and torch_npu 2.13.0.post1.
 The original four-device serving results below predate this dependency.
-For a separate all-W4 test on two devices, use the
-[W4A4F8 experiment](../../../docs/user_guide/quantization/mxfp4.md#two-device-w4a4f8-experiment-with-the-test-backend).
+Quantized experts require the separate MindIE-SD MX interface described in
+[the Preview quantization guide](../../../docs/user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950).
 
 After installing the common dependencies, use a MindIE-SD build from
 [`89a82851`](https://github.com/Ascend/MindIE-SD/tree/89a82851b38083218c8f8e2f9347e84822f3af79)

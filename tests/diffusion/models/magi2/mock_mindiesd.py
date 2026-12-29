@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Functional A5 stand-in for the proposed mindiesd.magi2 module, for tests only."""
+"""A5 test implementations of grouped linear and packed attention only."""
 
 import functools
 import logging
@@ -10,7 +10,6 @@ import torch
 import torch_npu
 
 from vllm_omni.diffusion.models.magi2.layers.native.attention_ops import correct_out_lse_with_sink
-from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import swiglu7_pair
 from vllm_omni.platforms.npu.quant.kv_quant_npu import get_quant_attention_rotation
 
 
@@ -59,94 +58,6 @@ def grouped_linear(x, *, weight, weight_scale, group_sizes, weight_dtype, act_dt
             for i, part in enumerate(x.split(group_sizes))
         ]
     )
-
-
-def local_moe_ffn(
-    x,
-    topk_probs,
-    topk_indices,
-    num_experts,
-    *,
-    w_gate,
-    w_up,
-    w_down,
-    x_shared,
-    w_shared_fc1,
-    w_shared_fc2,
-    shared_group_sizes,
-    fused,
-    gate_scale,
-    up_scale,
-    down_scale,
-    shared_fc1_scale,
-    shared_fc2_scale,
-    weight_dtype,
-    act_dtype,
-    scale_alg,
-):
-    """Proposed MX extension of MindIE-SD !1147. Both outputs stay BF16."""
-    _trace("local_moe_ffn", weight_dtype, act_dtype)
-    if not fused or (weight_dtype, act_dtype) not in (("mxfp4", "fp4"), ("mxfp8", "fp8")):
-        raise ValueError("Expected fused MX local_moe_ffn")
-    if topk_probs.dtype != torch.float32 or topk_indices.dtype != torch.int32:
-        raise ValueError("Expected FP32 probabilities and int32 expert indices")
-    top_k = topk_indices.shape[-1]
-    probs = topk_probs.to(x.dtype)
-    experts = num_experts
-    outputs = []
-    for h in range(x.shape[1]):
-        rows, row_ids, ends = torch_npu.npu_moe_init_routing_v2(
-            x[:, h].contiguous(),
-            topk_indices[h],
-            active_num=x.shape[0] * top_k,
-            expert_num=experts,
-            expert_tokens_num_type=0,
-            expert_tokens_num_flag=True,
-            active_expert_range=[0, experts],
-            quant_mode=-1,
-            row_idx_type=0,
-        )[:3]
-        bank = slice(h * experts, (h + 1) * experts)
-        args = dict(split_item=2, group_list_type=0, group_type=0, group_list=ends.long())
-
-        def project(tokens, weights, scales, bank=bank, args=args):
-            w = weights[bank]
-            s = scales[bank]
-            a, a_scale = _quant(tokens, act_dtype, scale_alg)
-            if act_dtype == "fp4":
-                w = w.clone()
-                args.update(x_dtype=torch_npu.float4_e2m1fn_x2, weight_dtype=torch_npu.float4_e2m1fn_x2)
-            return torch_npu.npu_grouped_matmul(
-                x=[a],
-                weight=[w.transpose(1, 2)],
-                scale=[s.view(experts, w.shape[1], -1, 2).transpose(1, 2)],
-                per_token_scale=[a_scale],
-                output_dtype=torch.bfloat16,
-                scale_dtype=torch_npu.float8_e8m0fnu,
-                per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-                **args,
-            )[0]
-
-        hidden = swiglu7_pair(project(rows, w_gate, gate_scale), project(rows, w_up, up_scale))
-        outputs.append(
-            torch_npu.npu_moe_token_unpermute(
-                permuted_tokens=project(hidden, w_down, down_scale),
-                sorted_indices=row_ids.abs(),
-                probs=probs[h],
-            )
-        )
-
-    def shared_ffn(tokens, bank):
-        def project_shared(x, weight, scale):
-            return _linear(x, weight[bank], scale[bank], weight_dtype, act_dtype, scale_alg)
-
-        gate_up = project_shared(tokens, w_shared_fc1, shared_fc1_scale)
-        hidden = swiglu7_pair(gate_up[..., 0::2], gate_up[..., 1::2])
-        return project_shared(hidden, w_shared_fc2, shared_fc2_scale)
-
-    shared = shared_ffn(x_shared, 0)
-    modality = torch.cat([shared_ffn(part, i + 1) for i, part in enumerate(x_shared.split(shared_group_sizes))])
-    return torch.stack(outputs, dim=1), shared + modality
 
 
 def packed_attention(q, k, v, *, cu_seqlens_q, cu_seqlens_k, sink, softmax_scale, softcap, act_dtype):

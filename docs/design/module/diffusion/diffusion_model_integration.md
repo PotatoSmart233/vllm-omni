@@ -182,7 +182,9 @@ in `mindiesd.layers._local_moe_ffn` with `fused=True`. The build needs
 the Ascend 950 kernel, ACLNN library and PyTorch registration. The
 3.3.4 wheel predates this operator. Missing operators and kernel errors
 propagate to the caller. Quantized calls use the proposed
-`mindiesd.magi2` namespace. Only tests provide that extension today.
+`mindiesd.magi2` namespace. The SD build must supply the quantized
+`local_moe_ffn` entry point for any MX expert layer. Missing MX operators
+raise an error without falling back to BF16 or a native MoE implementation.
 
 Omni owns checkpoint parsing, weight preparation, modality order,
 FP32 routing, Ulysses and inter-rank reductions. SD owns all activation
@@ -301,14 +303,17 @@ with zero values to the softmax denominator. MAGI-2 has no persistent KV cache.
 
 ### Validation of BF16 and the proposed MX extension
 
-The BF16 NPU test requires the real kernel. The functional MX stand-in lives in
-`tests/diffusion/models/magi2/mock_mindiesd.py`. The NPU tests inject
-it with pytest. It uses real Ascend MX quantization, matrix multiplication
-and attention operators. Its decomposed execution is unsuitable for SD
-performance measurements. To test serving, bind that single file read-only
-at `<site-packages>/mindiesd/magi2.py` in a disposable test container
-with the installed MindIE-SD package. Remove the mount to test SD itself.
-No production module imports the stand-in.
+The BF16 NPU test requires the real !1147 kernel. The MX weight tests
+exercise online packing and offline restoration independently of SD.
+Only the grouped linear and packed attention NPU tests inject the test
+implementations from `tests/diffusion/models/magi2/mock_mindiesd.py`.
+Do not mount that file over an installed SD package.
+
+The CPU tests inspect the MX call arguments and error propagation without
+performing expert computation. The NPU test `test_sd_mx_local_moe_ffn`
+calls the installed SD extension and compares both precision modes with
+a native reference. It skips when the extension module is absent. An
+installed extension missing the required operator fails the test.
 
 ```bash
 pytest -q tests/diffusion/models/magi2/test_sd_quant_config.py
