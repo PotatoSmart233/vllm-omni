@@ -1,0 +1,200 @@
+{
+  "model": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+  "measured_revision": "fc4f45351d99cc92ff811629277669571c07beca",
+  "software": {
+    "torch": "2.13.0+cpu",
+    "torch_npu": "2.13.0.post1",
+    "mindiesd": "3.3.4",
+    "vllm": "0.35.0+empty",
+    "vllm-ascend": "0.30.0.post2.dev232+ge1ee54b6c"
+  },
+  "sampler": "UniPC",
+  "settings": {
+    "prompt": "A stylish woman walks down a Tokyo street filled with warm glowing neon and animated city signage. She wears a black leather jacket, a long red dress, and black boots, and carries a black purse. She wears sunglasses and red lipstick. She walks confidently and casually. The street is damp and reflective, creating a mirror effect of the colorful lights. Many pedestrians walk about.",
+    "negative": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+    "seed": 0,
+    "height": 720,
+    "width": 1280,
+    "frames": 81,
+    "fps": 16,
+    "steps": 40,
+    "shift": 12,
+    "high_cfg": 4,
+    "low_cfg": 3,
+    "timesteps": [
+      999,
+      997,
+      995,
+      993,
+      990,
+      988,
+      985,
+      982,
+      979,
+      976,
+      972,
+      969,
+      965,
+      961,
+      956,
+      952,
+      947,
+      941,
+      936,
+      929,
+      922,
+      915,
+      907,
+      898,
+      888,
+      877,
+      865,
+      852,
+      837,
+      819,
+      799,
+      776,
+      749,
+      717,
+      678,
+      631,
+      571,
+      492,
+      386,
+      235
+    ],
+    "boundary": 0.875
+  },
+  "runs": {
+    "ref": {
+      "file": "bf16.mp4",
+      "weight": "BF16",
+      "activation": "BF16",
+      "attention": "BF16"
+    },
+    "online": {
+      "file": "weight-online.mp4",
+      "weight": "fouroversix",
+      "activation": "default",
+      "attention": "fp8"
+    },
+    "offline": {
+      "file": "weight-offline.mp4",
+      "weight": "fouroversix",
+      "activation": "default",
+      "attention": "fp8"
+    },
+    "acton": {
+      "file": "activation-online.mp4",
+      "weight": "default",
+      "activation": "fouroversix",
+      "attention": "fp8"
+    },
+    "actoff": {
+      "file": "activation-offline.mp4",
+      "weight": "default",
+      "activation": "fouroversix",
+      "attention": "fp8"
+    },
+    "bothon": {
+      "file": "both-online.mp4",
+      "weight": "fouroversix",
+      "activation": "fouroversix",
+      "attention": "fp8"
+    },
+    "bothoff": {
+      "file": "both-offline.mp4",
+      "weight": "fouroversix",
+      "activation": "fouroversix",
+      "attention": "fp8"
+    }
+  },
+  "scoring": {
+    "python": "3.12.16",
+    "numpy": "2.3.5",
+    "scipy": "1.18.1",
+    "skimage": "0.25.2",
+    "imageio_ffmpeg": "0.6.0",
+    "ffmpeg": "7.1-essentials_build-www.gyan.dev"
+  },
+  "ssim": {
+    "W_FOS": {
+      "left": "offline",
+      "right": "online",
+      "ssim": 0.6827285238695038,
+      "identical_rgb": 0
+    },
+    "A_FOS": {
+      "left": "actoff",
+      "right": "acton",
+      "ssim": 0.3906609243767539,
+      "identical_rgb": 0
+    },
+    "WA_FOS": {
+      "left": "bothoff",
+      "right": "bothon",
+      "ssim": 0.5979556422809451,
+      "identical_rgb": 0
+    },
+    "online_bf16": {
+      "left": "ref",
+      "right": "online",
+      "ssim": 0.30210620908902386,
+      "identical_rgb": 0
+    },
+    "offline_bf16": {
+      "left": "ref",
+      "right": "offline",
+      "ssim": 0.30143201882775145,
+      "identical_rgb": 0
+    },
+    "acton_bf16": {
+      "left": "ref",
+      "right": "acton",
+      "ssim": 0.27390074991498625,
+      "identical_rgb": 0
+    },
+    "actoff_bf16": {
+      "left": "ref",
+      "right": "actoff",
+      "ssim": 0.3184194000967679,
+      "identical_rgb": 0
+    },
+    "bothon_bf16": {
+      "left": "ref",
+      "right": "bothon",
+      "ssim": 0.31419713504398994,
+      "identical_rgb": 0
+    },
+    "bothoff_bf16": {
+      "left": "ref",
+      "right": "bothoff",
+      "ssim": 0.30887887756981736,
+      "identical_rgb": 0
+    },
+    "activation_on": {
+      "left": "online",
+      "right": "bothon",
+      "ssim": 0.5566137116116894,
+      "identical_rgb": 0
+    },
+    "activation_off": {
+      "left": "offline",
+      "right": "bothoff",
+      "ssim": 0.525461172607515,
+      "identical_rgb": 0
+    },
+    "weight_on": {
+      "left": "acton",
+      "right": "bothon",
+      "ssim": 0.4469134764673465,
+      "identical_rgb": 0
+    },
+    "weight_off": {
+      "left": "actoff",
+      "right": "bothoff",
+      "ssim": 0.5818426215820087,
+      "identical_rgb": 0
+    }
+  }
+}

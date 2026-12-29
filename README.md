@@ -1,5 +1,7 @@
 # Generated Wan2.2 T2V examples for RFC #10598
 
+[Additional A5 results](wan22-a5-fc4f45351d/README.md) cover online and converted checkpoints with FourOverSix on weights, activations or both. The earlier samples below use different settings.
+
 Each file was generated with Wan-AI/Wan2.2-T2V-A14B-Diffusers on Ascend 950DT. The BF16 output is a generated reference. This is a single-prompt development comparison from a patched checkout of `7184ca919c869d8a7cbe886bff38df31be651991`. It predates the submission commits. The numbers describe these files only.
 
 | Generated video | Mean RGB SSIM vs BF16 | PSNR (dB) | SHA-256 |
