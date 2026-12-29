@@ -64,24 +64,8 @@ def test_packed_mxfp8_sink(linear_attention_backend):
     assert (out.cpu().float() - ref.float()).norm() / ref.float().norm() < 0.1
 
 
-def _moe_layers(method):
+def _moe_layers(method, config):
     torch.manual_seed(30)
-    config = Magi2PreviewConfig(
-        num_layers=1,
-        hidden_size=256,
-        head_dim=128,
-        num_query_groups=2,
-        multimodal_layers=(0,),
-        moe=Magi2MoEConfig(
-            num_heads=2,
-            num_experts=4,
-            top_k=2,
-            layers=(0,),
-            expert_intermediate_size=256,
-            shared_expert_intermediate_size=128,
-            modality_shared_expert_intermediate_size=128,
-        ),
-    )
     ref = Magi2PreviewTransformer(config)
     for param in ref.parameters():
         param.normal_(std=0.02)
@@ -99,7 +83,23 @@ def _moe_layers(method):
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
 @torch.no_grad()
 def test_mx_expert_weights_roundtrip(method):
-    ref, online, offline = _moe_layers(method)
+    config = Magi2PreviewConfig(
+        num_layers=1,
+        hidden_size=256,
+        head_dim=128,
+        num_query_groups=2,
+        multimodal_layers=(0,),
+        moe=Magi2MoEConfig(
+            num_heads=2,
+            num_experts=4,
+            top_k=2,
+            layers=(0,),
+            expert_intermediate_size=256,
+            shared_expert_intermediate_size=128,
+            modality_shared_expert_intermediate_size=128,
+        ),
+    )
+    ref, online, offline = _moe_layers(method, config)
     expert = online.moe_mlp
     for name in ("W_gate", "W_up", "W_down"):
         source = getattr(ref.moe_mlp, name).npu().transpose(-1, -2)
@@ -119,8 +119,9 @@ def test_mx_expert_weights_roundtrip(method):
 def test_sd_mx_local_moe_ffn(method):
     if find_spec("mindiesd") is None or find_spec("mindiesd.magi2") is None:
         pytest.skip("requires the MindIE-SD MAGI-2 MX extension")
-    ref_layer, online, offline = _moe_layers(method)
-    x = torch.randn(32, 256, dtype=torch.bfloat16, device="npu")
+    config = Magi2PreviewConfig(num_layers=1, multimodal_layers=(0,), moe=Magi2MoEConfig(layers=(0,)))
+    ref_layer, online, offline = _moe_layers(method, config)
+    x = torch.randn(32, config.hidden_size, dtype=torch.bfloat16, device="npu")
     shared_x = torch.randn_like(x)
     dispatcher = ModalityDispatcher(torch.tensor([0] * 13 + [2] * 19, device="npu"), 3)
     output, shared = online.run_experts(shared_x, x, dispatcher)
@@ -138,8 +139,8 @@ def test_sd_mx_local_moe_ffn(method):
         )
     assert shared.dtype == output.dtype == torch.bfloat16
     by_head = torch.cosine_similarity(
-        output.float().reshape(32, 2, -1).transpose(0, 1).flatten(1),
-        oracle.float().reshape(32, 2, -1).transpose(0, 1).flatten(1),
+        output.float().reshape(32, config.moe.num_heads, -1).transpose(0, 1).flatten(1),
+        oracle.float().reshape(32, config.moe.num_heads, -1).transpose(0, 1).flatten(1),
         dim=1,
     )
     assert (by_head > 0.9).all(), by_head
