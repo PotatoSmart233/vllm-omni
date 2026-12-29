@@ -13,6 +13,7 @@ import torch
 
 from vllm_omni.diffusion.models.magi2 import modeling_magi2 as model
 from vllm_omni.diffusion.models.magi2 import pipeline_magi2 as pipeline
+from vllm_omni.diffusion.models.magi2 import sd
 from vllm_omni.diffusion.models.magi2.attention import VarlenHandler, packed_attention_with_sink
 from vllm_omni.diffusion.models.magi2.common_layers import Magi2GroupedLinear
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2MoEConfig, Magi2PreviewConfig
@@ -32,7 +33,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 def platform(monkeypatch):
     fake = Mock()
     fake.is_npu.return_value = True
-    for module in (pipeline, mxfp4_config, mxfp8_config):
+    fake.get_torch_device.return_value = torch.device("cpu")
+    for module in (pipeline, sd, mxfp4_config, mxfp8_config):
         monkeypatch.setattr(module, "current_omni_platform", fake)
     monkeypatch.setattr(model, "Magi2MultiHeadMoE", Magi2MultiHeadMoE)
     return fake
@@ -198,9 +200,32 @@ def test_strict_offline_load(method, cols, dtype):
 
 
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
+def test_disk_online_shard_uses_worker_device_for_cpu_offload(tmp_path, platform, monkeypatch, method):
+    path = tmp_path / "preview/config.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"quantization_config": {"quant_method": method}}))
+    od = SimpleNamespace(quantization_config=None, enable_layerwise_offload=True)
+    config = pipeline._resolve_magi2_quant_config(od, tmp_path)
+    linear = Magi2GroupedLinear(128, 16, device="cpu", quant_config=config, prefix="transformer.proj")
+    platform.get_torch_device.return_value = torch.device("meta")
+    data = torch.ones_like(linear.weight.view(torch.uint8)).view(linear.weight.dtype)
+    scales = torch.full_like(linear.weight_scale, 127)
+
+    def prepare(spec, shard):
+        assert shard.device.type == "meta"
+        assert not spec.offline
+        return data, scales
+
+    monkeypatch.setattr(GroupedMXWeightSpec, "prepare", prepare)
+    linear.mx_method.load_online(linear, "weight", torch.zeros(16, 128, dtype=torch.bfloat16))
+    platform.get_torch_device.assert_called_once_with()
+    assert linear.weight.is_cpu and linear.weight_scale.is_cpu
+    assert torch.equal(linear.weight.view(torch.uint8), data.view(torch.uint8))
+    assert torch.equal(linear.weight_scale, scales)
+
+
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
 def test_online_to_serialized_roundtrip(monkeypatch, tmp_path, method):
-    # Keep actual TP/EP loading, transposition and shape checks. Replace only
-    # the device-specific conversion with deterministic bytes on CPU.
     def quantize(flat, *args, **kwargs):
         rows, k = flat.shape
         raw = flat.contiguous().view(torch.uint8)[:, 1::2]

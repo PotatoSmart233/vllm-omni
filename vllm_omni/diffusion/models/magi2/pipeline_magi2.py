@@ -428,8 +428,6 @@ def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root:
     preview_config_path = Path(checkpoint_root) / "preview" / "config.json"
     if preview_config_path.is_file():
         disk_config = json.loads(preview_config_path.read_text()).get("quantization_config")
-    # The original Preview export labels packed W4 bytes with its old activation
-    # policy. Only translate serialized checkpoint metadata, never a runtime option.
     if (
         isinstance(disk_config, dict)
         and disk_config.get("quant_method") == "w4a8_mxfp4"
@@ -709,8 +707,9 @@ class Magi2Pipeline(
             if quant_config is None:
                 check_bf16_local_moe_ffn()
             else:
-                sd_op("grouped_linear")
                 ignored = set(quant_config.ignored_layers or [])
+                if not ignored:
+                    sd_op("grouped_linear")
                 routes = {f"transformer.block.layers.{i}.mlp.moe_mlp" for i in MAGI2_PREVIEW_CONFIG.moe.layers}
                 if routes & ignored:
                     check_bf16_local_moe_ffn()

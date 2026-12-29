@@ -41,6 +41,10 @@ def test_mx_forward(method):
     x = torch.randn(87, 256, dtype=torch.bfloat16, device="npu")
     w = torch.randn(72, 256, dtype=x.dtype, device=x.device) * 0.02
     linear.mx_method.load_online(linear, "weight", w)
+    cpu = Magi2GroupedLinear(256, 24, num_experts=3, quant_config=config, prefix="proj", device="cpu", tp_group=group)
+    cpu.mx_method.load_online(cpu, "weight", w.cpu())
+    assert torch.equal(cpu.weight.view(torch.uint8), linear.weight.view(torch.uint8).cpu())
+    assert torch.equal(cpu.weight_scale, linear.weight_scale.cpu())
     dispatcher = ModalityDispatcher(torch.tensor([0] * 50 + [2] * 37, device=x.device), 3)
     result = linear(x, dispatcher)
     expected = torch.cat([x[:50] @ w[:24].T, x[50:] @ w[-24:].T])

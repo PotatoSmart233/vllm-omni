@@ -12,6 +12,8 @@ import torch
 from torch import nn
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 
+from vllm_omni.platforms import current_omni_platform
+
 if TYPE_CHECKING:
     from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
 
@@ -74,7 +76,8 @@ class Magi2MXMethod(QuantizeMethodBase):
         if tuple(tensor.shape) != self.shapes[name]:
             raise ValueError(f"Invalid MAGI-2 logical shape for {name}: {tensor.shape}, expected {self.shapes[name]}")
         target = getattr(layer, name)
-        weight, scale = self.spec.prepare(tensor.to(target.device))
+        device = current_omni_platform.get_torch_device() if target.is_cpu else target.device
+        weight, scale = self.spec.prepare(tensor.to(device))
         target.copy_(weight)
         getattr(layer, name + "_scale").copy_(scale)
 

@@ -197,6 +197,11 @@ Both `Magi2GroupedLinear` and the NPU MH-MoE layer use
 `create_grouped_quant_method(prefix, spec)` to construct `Magi2MXMethod`.
 It checks the requested weight and activation pair against the MX
 policies below before allocating weights or calling MindIE-SD.
+When parameters reside on CPU during loading, each floating local shard
+is quantized on the worker's current NPU. The loader copies the packed
+weights and scales back to the CPU parameters. Serialized loading skips
+this conversion. With an explicit skip list, grouped linear resolves
+its SD operation on first use so a skipped projection needs no MX kernel.
 
 | Preview policy | `weight_dtype` | `act_dtype` | Weight source |
 | --- | --- | --- | --- |
