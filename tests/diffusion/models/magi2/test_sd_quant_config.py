@@ -6,7 +6,6 @@
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -30,8 +29,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 @pytest.fixture(autouse=True)
-def platform(monkeypatch):
-    fake = Mock()
+def platform(mocker, monkeypatch):
+    fake = mocker.Mock()
     fake.is_npu.return_value = True
     fake.get_torch_device.return_value = torch.device("cpu")
     for module in (pipeline, sd, mxfp4_config, mxfp8_config):
@@ -234,7 +233,7 @@ def test_disk_online_shard_uses_worker_device_for_cpu_offload(tmp_path, platform
 
 
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
-def test_online_to_serialized_roundtrip(monkeypatch, tmp_path, method):
+def test_online_to_serialized_roundtrip(mocker, monkeypatch, tmp_path, method):
     def quantize(flat, *args, **kwargs):
         rows, k = flat.shape
         raw = flat.contiguous().view(torch.uint8)[:, 1::2]
@@ -244,9 +243,9 @@ def test_online_to_serialized_roundtrip(monkeypatch, tmp_path, method):
             data = raw.contiguous().view(torch.float8_e4m3fn)
         return data, raw[:, ::32].contiguous().view(rows, k // 32)
 
-    npu = Mock()
+    npu = mocker.Mock()
     npu.npu_dynamic_mx_quant.side_effect = quantize
-    experts = Mock()
+    experts = mocker.Mock()
     experts.quantize_expert_weight.side_effect = quantize
     monkeypatch.setitem(sys.modules, "torch_npu", npu)
     monkeypatch.setitem(sys.modules, "vllm_omni.platforms.npu.layers.moe.expert_weight_quantization", experts)
@@ -279,7 +278,7 @@ def _inputs():
     return x, ModalityDispatcher(torch.tensor([0, 0, 2, 2, 2]), 3)
 
 
-def test_sd_mx_moe_contract(monkeypatch):
+def test_sd_mx_moe_contract(mocker, monkeypatch):
     layer = _tiny(_mixed()).layers[1].mlp
     for mod in (layer.shared_expert_fc1, layer.modality_specific_shared_expert_fc1):
         for param in (mod.weight, mod.weight_scale):
@@ -287,7 +286,7 @@ def test_sd_mx_moe_contract(monkeypatch):
     moe = layer.moe_mlp
     moe.gate.detach().zero_()
     moe.router.expert_bias_ema.view(2, 4)[:, 1::2] = 10
-    backend = Mock(spec_set=["local_moe_ffn_mixed_w4a4_w8a8"])
+    backend = mocker.Mock(spec_set=["local_moe_ffn_mixed_w4a4_w8a8"])
     monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", backend)
     x, dispatcher = _inputs()
     routed = torch.randn_like(x)
@@ -320,10 +319,10 @@ def test_sd_mx_moe_contract(monkeypatch):
             assert torch.equal(kw[arg], expected)
 
 
-def test_mx_moe_requires_sd_operator(monkeypatch):
+def test_mx_moe_requires_sd_operator(mocker, monkeypatch):
     layer = _tiny(_mixed()).layers[1].mlp
     x, dispatcher = _inputs()
-    partial = Mock(spec_set=["local_moe_ffn_bf16"])
+    partial = mocker.Mock(spec_set=["local_moe_ffn_bf16"])
     monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", partial)
     with pytest.raises(RuntimeError, match="mhmoe.local_moe_ffn_mixed_w4a4_w8a8"):
         layer.run_experts(x, x, dispatcher)
@@ -337,13 +336,13 @@ def test_uniform_expert_preflight_rejects_d512(method):
 
 
 @pytest.mark.parametrize("mixed", [True, False])
-def test_backend_preflight(monkeypatch, mixed):
+def test_backend_preflight(mocker, monkeypatch, mixed):
     path = "mindiesd.layers.mhmoe"
     monkeypatch.setitem(sys.modules, path, None)
     with pytest.raises(RuntimeError, match="MindIE-SD"):
         check_local_moe_backend(mixed)
-    backend = Mock()
-    common = Mock()
+    backend = mocker.Mock()
+    common = mocker.Mock()
     monkeypatch.setitem(sys.modules, path, backend)
     monkeypatch.setitem(sys.modules, path + ".mhmoe_common", common)
     check = common.is_op_backend_available
@@ -377,8 +376,23 @@ def test_reject_partial_shared_skip():
         _tiny(_offline(ignored_layers=["transformer.block.layers.1.mlp.shared_expert_fc1"]))
 
 
-@pytest.mark.parametrize("skip", [False, True])
-def test_bf16_fused_only(monkeypatch, skip):
+@pytest.mark.parametrize(
+    "component,layer",
+    [
+        ("transformer", "shared_expert_fc1"),
+        ("transformer.shared_experts", "moe_mlp"),
+        ("transformer.shared_experts", "split_linear"),
+    ],
+)
+def test_reject_misplaced_mixed_skip(component, layer):
+    config = _mixed()
+    config.resolve(component).ignored_layers = [f"transformer.block.layers.1.mlp.{layer}"]
+    with pytest.raises(ValueError, match="ignored_layers.*component"):
+        _tiny(config)
+
+
+@pytest.mark.parametrize("skip", ["none", "uniform", "mixed"])
+def test_bf16_fused_only(mocker, monkeypatch, skip):
     names = [
         "moe_mlp",
         "shared_expert_fc1",
@@ -386,14 +400,24 @@ def test_bf16_fused_only(monkeypatch, skip):
         "modality_specific_shared_expert_fc1",
         "modality_specific_shared_expert_fc2",
     ]
-    cfg = _offline(ignored_layers=["transformer.block.layers.1.mlp." + name for name in names]) if skip else None
+    paths = ["transformer.block.layers.1.mlp." + name for name in names]
+    cfg = None
+    if skip == "uniform":
+        cfg = _offline(ignored_layers=paths)
+    elif skip == "mixed":
+        cfg = _mixed()
+        cfg.resolve("transformer").ignored_layers = paths[:1]
+        cfg.resolve("transformer.shared_experts").ignored_layers = paths[1:]
     layer = _tiny(cfg).layers[1].mlp
+    assert all(getattr(layer, name).mx_method is None for name in names)
+    if skip == "mixed":
+        assert layer.split_linear.mx_method.spec == GroupedMXWeightSpec("mxfp4", scale_alg=2)
     x, dispatcher = _inputs()
     path = "mindiesd.layers.mhmoe"
     monkeypatch.setitem(sys.modules, path, None)
     with pytest.raises(RuntimeError, match="mhmoe.local_moe_ffn_bf16"):
         layer.run_experts(x, x, dispatcher)
-    backend = Mock()
+    backend = mocker.Mock()
     monkeypatch.setitem(sys.modules, path, backend)
     output = torch.randn_like(x)
     backend.local_moe_ffn_bf16.return_value = (x.view(5, 2, 64), output)
@@ -406,23 +430,23 @@ def test_bf16_fused_only(monkeypatch, skip):
     assert "weight_dtype" not in kw and "gate_scale" not in kw
     assert shared is output
     monkeypatch.setattr(layer, "merge_linear", torch.nn.Identity())
-    monkeypatch.setattr(layer, "_shared_experts", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(layer, "_shared_experts", mocker.Mock(side_effect=AssertionError))
     torch.testing.assert_close(layer.combine(shared, routed, dispatcher), x + output)
     backend.local_moe_ffn_bf16.return_value = (x.view(5, 2, 64), None)
     with pytest.raises(RuntimeError, match="shared output"):
         layer.run_experts(x, x, dispatcher)
 
 
-def test_sp_keeps_shared_tokens_local(monkeypatch):
+def test_sp_keeps_shared_tokens_local(mocker, monkeypatch):
     layer = _tiny(None).layers[1].mlp
     x, dispatcher = _inputs()
     moe = layer.moe_mlp
     remote = x.new_zeros((9, 2, 64))
-    dispatch = Mock(return_value=(remote, [5, 4]))
-    restore = Mock(return_value=x)
+    dispatch = mocker.Mock(return_value=(remote, [5, 4]))
+    restore = mocker.Mock(return_value=x)
     monkeypatch.setattr(moe, "_dispatch_heads", dispatch)
     monkeypatch.setattr(moe, "_restore_heads", restore)
-    backend = Mock()
+    backend = mocker.Mock()
     monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", backend)
     backend.local_moe_ffn_bf16.return_value = (remote, x)
     _, shared = layer.run_experts(x, x, dispatcher)
@@ -433,7 +457,7 @@ def test_sp_keeps_shared_tokens_local(monkeypatch):
 
 
 @pytest.mark.parametrize("overlap", [False, True])
-def test_ulysses_preserves_mxfp8_policy(monkeypatch, overlap):
+def test_ulysses_preserves_mxfp8_policy(mocker, monkeypatch, overlap):
     options = attention.Magi2NpuOptions(ulysses_overlap=overlap)
     kernel = attention.Magi2PackedAttentionKernel(-1.0, options, kv_quant_dtype="mxfp8")
     q = torch.randn(8, 4, 64, dtype=torch.bfloat16)
@@ -442,8 +466,8 @@ def test_ulysses_preserves_mxfp8_policy(monkeypatch, overlap):
     monkeypatch.setattr(attention, "_overlap_layout", lambda *a, **kw: ("test",) if overlap else None)
     monkeypatch.setattr(attention, "_OVERLAP_VALIDATED", {("test",)})
     monkeypatch.setattr(attention, "_OVERLAP_BAD_LAYOUTS", set())
-    plain = Mock(return_value=q)
-    chunked = Mock(return_value=q)
+    plain = mocker.Mock(return_value=q)
+    chunked = mocker.Mock(return_value=q)
     monkeypatch.setattr(attention, "_ulysses_packed_attention_plain", plain)
     monkeypatch.setattr(attention, "_ulysses_packed_attention_overlap", chunked)
     metadata = SimpleNamespace(extra={"magi2_varlen": VarlenHandler(None, None), "magi2_split_sizes": [8]})
@@ -460,10 +484,10 @@ def test_ulysses_preserves_mxfp8_policy(monkeypatch, overlap):
         chunked.assert_not_called()
 
 
-def test_mxfp8_npu_boundary(monkeypatch):
+def test_mxfp8_npu_boundary(mocker, monkeypatch):
     from vllm_omni.diffusion.models.magi2.layers.npu import attention_ops
 
-    backend = Mock()
+    backend = mocker.Mock()
     monkeypatch.setattr(attention_ops, "mxfp8_attention_with_sink", backend)
     q, k, v = torch.randn(3, 8, 2, 64, dtype=torch.bfloat16).unbind()
     cu = torch.tensor([0, 3, 8], dtype=torch.int32)
@@ -510,12 +534,12 @@ def test_offline_ep_weight_and_scale_must_use_same_rows(monkeypatch, method):
 
 
 @pytest.mark.parametrize("method,activation", [("mxfp4", "fp4"), ("mxfp8", "fp8")])
-def test_grouped_linear_mx_precision(monkeypatch, method, activation):
+def test_grouped_linear_mx_precision(mocker, monkeypatch, method, activation):
     from vllm_omni.diffusion.models.magi2.layers.npu import mx_linear
 
     layer = Magi2GroupedLinear(128, 128, quant_config=build_quant_config(method), prefix="proj")
     x = torch.randn(2, 128, dtype=torch.bfloat16)
-    op = Mock(return_value=x)
+    op = mocker.Mock(return_value=x)
     monkeypatch.setattr(mx_linear, "grouped_linear", op)
     assert layer(x) is x
     op.assert_called_once()
@@ -524,8 +548,8 @@ def test_grouped_linear_mx_precision(monkeypatch, method, activation):
 
 
 @pytest.mark.parametrize("method,act", [("mxfp4", "fp8"), ("mxfp8", "fp4")])
-def test_magi2_layers_reject_unsupported_precision_pair(method, act):
-    spec = Mock(spec=GroupedMXWeightSpec, method=method, act_quant=act)
+def test_magi2_layers_reject_unsupported_precision_pair(mocker, method, act):
+    spec = mocker.Mock(spec=GroupedMXWeightSpec, method=method, act_quant=act)
     linear = Magi2GroupedLinear(128, 128)
     moe = Magi2MultiHeadMoE(Magi2MultiHeadMoEConfig(128, 2, 4, 2, 256, torch.bfloat16))
     with pytest.raises(NotImplementedError, match=f"grouped_linear.*{method}.*{act}"):
@@ -535,8 +559,8 @@ def test_magi2_layers_reject_unsupported_precision_pair(method, act):
 
 
 @pytest.mark.parametrize("mx", [False, True])
-def test_sd_errors_propagate(monkeypatch, mx):
-    backend = Mock()
+def test_sd_errors_propagate(mocker, monkeypatch, mx):
+    backend = mocker.Mock()
     op = backend.local_moe_ffn_mixed_w4a4_w8a8 if mx else backend.local_moe_ffn_bf16
     op.side_effect = RuntimeError("SD kernel failed")
     monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", backend)

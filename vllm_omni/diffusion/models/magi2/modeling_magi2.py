@@ -874,6 +874,8 @@ class Magi2PreviewTransformer(nn.Module):
             module = modules.get(name)
             if not isinstance(module, (Magi2GroupedLinear, Magi2MultiHeadMoE)):
                 invalid.append(name)
+            elif module.mx_method is not None:
+                raise ValueError(f"ignored_layers entry {name!r} must be set on the component that quantizes it")
         if invalid:
             raise ValueError(
                 "ignored_layers requires exact runtime paths (with the 'transformer.' root) of "
