@@ -370,7 +370,6 @@ def ulysses_packed_attention_with_sink(
     layout = _overlap_layout(q, k, v, split_sizes, group, chunks, sink=sink)
 
     if layout is not None and mxfp8:
-        # A BF16 validation cannot certify the quantized attention kernel.
         layout = (layout, "mxfp8")
 
     def plain() -> torch.Tensor:
