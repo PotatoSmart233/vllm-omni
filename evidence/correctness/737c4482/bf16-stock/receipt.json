@@ -1,0 +1,54 @@
+{
+  "revision": "737c4482a5bdd4dd79b146424f46ea1b55512f00",
+  "mode": "bf16-stock",
+  "model": "MAGI-2 Preview",
+  "generated": true,
+  "prompt": "A fox walks through snow",
+  "seed": 42,
+  "steps": 30,
+  "device": "2x Ascend 950DT",
+  "sp": 2,
+  "tp": 1,
+  "http_status": 200,
+  "sd": "3.3.4 stock",
+  "execution": "BF16 native NPU, stock MindIE-SD 3.3.4",
+  "decoded_with": "FFmpeg 4.4.2",
+  "identical_reference": "943fc0c2495f994a15ab291edacc9f5287232c83",
+  "source_files_checked": 2904,
+  "d256": false,
+  "offload": "rank-local, 40 blocks",
+  "backend_evidence": "upstream native implementation and two DLO workers",
+  "frames": 125,
+  "unique_frames": 125,
+  "fps": 12.5,
+  "size": [
+    448,
+    256
+  ],
+  "channels": 2,
+  "rate": 44100,
+  "samples_per_channel": 441344,
+  "valid_samples": 441000,
+  "start_delta_ms": 0.0,
+  "end_delta_ms": 0.0,
+  "video_end_s": 10.0,
+  "audio_end_s": 10.0,
+  "rms_dbfs": [
+    -30.339,
+    -30.339
+  ],
+  "checks": {
+    "logs": true,
+    "video": true,
+    "sound": true,
+    "pts": true,
+    "padding": true
+  },
+  "peak_header_mb": 55986.0,
+  "sha256": {
+    "fox.mp4": "efb2c35a0d2b103e5a72240214d28e4480e354c18b475fee6a02bde4e834476d",
+    "frames.sha256": "0a6ce8f64569d673eba39b41aa57d66e0f8758b1ef8d63cdc6928aa6e31fcdbb",
+    "pcm.sha256": "f741b3fa1bc0ebf9acafe83a94c46903a76f7885f0d5872e34d1148f4bff526c",
+    "timeline.csv": "e5b60cde5d6f1450714e02ce625a45b20536a4ad08230b447304a40813c51453"
+  }
+}

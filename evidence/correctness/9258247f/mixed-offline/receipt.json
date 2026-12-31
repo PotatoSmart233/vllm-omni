@@ -1,0 +1,54 @@
+{
+  "revision": "9258247f0ed10b38bcd905f026ffd03e4243dc09",
+  "mode": "mixed-offline",
+  "model": "MAGI-2 Preview",
+  "generated": true,
+  "prompt": "A fox walks through snow",
+  "seed": 42,
+  "steps": 30,
+  "device": "2x Ascend 950DT",
+  "sp": 2,
+  "tp": 1,
+  "http_status": 200,
+  "sd": "d82eda8123b861ea3e43b3848aa5672799d05830",
+  "execution": "routed W4A4 / shared W8A8 / attention MXFP8",
+  "decoded_with": "FFmpeg 4.4.2",
+  "identical_reference": "943fc0c2495f994a15ab291edacc9f5287232c83",
+  "source_files_checked": 32,
+  "serialized": true,
+  "MXFP4_per_rank": 236,
+  "MXFP8_per_rank": 144,
+  "frames": 125,
+  "unique_frames": 125,
+  "fps": 12.5,
+  "size": [
+    448,
+    256
+  ],
+  "channels": 2,
+  "rate": 44100,
+  "samples_per_channel": 441344,
+  "valid_samples": 441000,
+  "start_delta_ms": 0.0,
+  "end_delta_ms": 0.0,
+  "video_end_s": 10.0,
+  "audio_end_s": 10.0,
+  "rms_dbfs": [
+    -29.598,
+    -29.598
+  ],
+  "checks": {
+    "logs": true,
+    "video": true,
+    "sound": true,
+    "pts": true,
+    "padding": true
+  },
+  "peak_header_mb": 49566.0,
+  "sha256": {
+    "fox.mp4": "075a4d8b3e81dfe58ee85fc5f7ff9a338ff13d7e248e89b059d301a4ed7e4df4",
+    "frames.sha256": "4433daf79c3e55eb8ce4b966d45393944e1b36c0b8a82a870e30185d26e9e12c",
+    "pcm.sha256": "aa359198b118d8a2a39a8373d78e878e5d4c17e7a98f46b31794beba3e516452",
+    "timeline.csv": "e5b60cde5d6f1450714e02ce625a45b20536a4ad08230b447304a40813c51453"
+  }
+}
